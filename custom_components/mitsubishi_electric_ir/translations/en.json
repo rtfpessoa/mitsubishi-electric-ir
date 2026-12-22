@@ -1,0 +1,46 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "This emitter already controls a Mitsubishi AC.",
+      "no_infrared_emitters": "No infrared emitter found. Set up your Broadlink first."
+    },
+    "step": {
+      "user": {
+        "title": "Set up Mitsubishi AC",
+        "description": "Choose the infrared emitter that points at your air conditioner.",
+        "data": {
+          "emitter_entity_id": "Infrared emitter"
+        }
+      }
+    }
+  },
+  "entity": {
+    "climate": {
+      "ac": {
+        "state_attributes": {
+          "fan_mode": {
+            "state": {
+              "auto": "Auto",
+              "quiet": "Quiet",
+              "1": "1",
+              "2": "2",
+              "3": "3",
+              "4": "4"
+            }
+          },
+          "swing_mode": {
+            "state": {
+              "auto": "Auto",
+              "1": "1 (highest)",
+              "2": "2",
+              "3": "3",
+              "4": "4",
+              "5": "5 (lowest)",
+              "swing": "Swing"
+            }
+          }
+        }
+      }
+    }
+  }
+}
