@@ -2,19 +2,41 @@
   "config": {
     "abort": {
       "already_configured": "This emitter already controls a Mitsubishi AC.",
-      "no_infrared_emitters": "No infrared emitter found. Set up your Broadlink first."
+      "no_infrared_emitters": "No infrared emitter found. Set up a device that sends infrared first, such as a Broadlink remote."
     },
     "step": {
+      "reconfigure": {
+        "title": "Change infrared devices",
+        "description": "Choose the infrared devices that reach your air conditioner.",
+        "data": {
+          "emitter_entity_id": "Infrared emitter",
+          "receiver_entity_id": "Infrared receiver"
+        },
+        "data_description": {
+          "emitter_entity_id": "The device that sends commands to the air conditioner, such as a Broadlink remote.",
+          "receiver_entity_id": "Optional. A device in the same room that hears the handset, so Home Assistant can follow what you press on it."
+        }
+      },
       "user": {
         "title": "Set up Mitsubishi AC",
-        "description": "Choose the infrared emitter that points at your air conditioner.",
+        "description": "Choose the infrared devices that reach your air conditioner.",
         "data": {
-          "emitter_entity_id": "Infrared emitter"
+          "emitter_entity_id": "Infrared emitter",
+          "receiver_entity_id": "Infrared receiver"
+        },
+        "data_description": {
+          "emitter_entity_id": "The device that sends commands to the air conditioner, such as a Broadlink remote.",
+          "receiver_entity_id": "Optional. A device in the same room that hears the handset, so Home Assistant can follow what you press on it."
         }
       }
     }
   },
   "entity": {
+    "button": {
+      "powerful": {
+        "name": "Powerful"
+      }
+    },
     "climate": {
       "ac": {
         "state_attributes": {
@@ -40,6 +62,72 @@
             }
           }
         }
+      }
+    },
+    "select": {
+      "horizontal_vane": {
+        "name": "Horizontal vane",
+        "state": {
+          "left": "Left",
+          "center_left": "Center left",
+          "center": "Center",
+          "center_right": "Center right",
+          "right": "Right",
+          "split": "Split",
+          "swing": "Swing"
+        }
+      }
+    },
+    "sensor": {
+      "last_command": {
+        "name": "Last command"
+      },
+      "last_handset_signal": {
+        "name": "Last handset signal"
+      }
+    },
+    "switch": {
+      "econo_cool": {
+        "name": "Econo cool"
+      },
+      "night_mode": {
+        "name": "Night mode"
+      }
+    }
+  },
+  "exceptions": {
+    "emitter_missing": {
+      "message": "The infrared emitter {entity} no longer exists. Set it up again, or choose another one with Reconfigure."
+    },
+    "powerful_needs_power": {
+      "message": "Turn the air conditioner on before starting Powerful mode."
+    },
+    "reloading": {
+      "message": "The air conditioner is being reloaded, so nothing was sent. Try again in a moment."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Mitsubishi AC settings",
+        "data": {
+          "temperature_sensor": "Room temperature sensor",
+          "humidity_sensor": "Room humidity sensor",
+          "fan_speeds": "Fan speeds"
+        },
+        "data_description": {
+          "temperature_sensor": "Optional. Shown as the current temperature, since the air conditioner cannot report it.",
+          "humidity_sensor": "Optional. Shown as the current humidity.",
+          "fan_speeds": "How many numbered fan speeds the handset has, not counting auto and quiet."
+        }
+      }
+    }
+  },
+  "selector": {
+    "fan_speeds": {
+      "options": {
+        "3": "3 speeds",
+        "4": "4 speeds"
       }
     }
   }

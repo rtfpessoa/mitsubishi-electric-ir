@@ -1,0 +1,38 @@
+{
+  "entity": {
+    "button": {
+      "powerful": { "default": "mdi:rocket-launch" }
+    },
+    "climate": {
+      "ac": {
+        "state_attributes": {
+          "fan_mode": {
+            "default": "mdi:fan",
+            "state": {
+              "1": "mdi:fan-speed-1",
+              "2": "mdi:fan-speed-2",
+              "3": "mdi:fan-speed-3",
+              "auto": "mdi:fan-auto",
+              "quiet": "mdi:fan-minus"
+            }
+          },
+          "swing_mode": {
+            "default": "mdi:arrow-up-down",
+            "state": { "swing": "mdi:arrow-oscillating" }
+          }
+        }
+      }
+    },
+    "select": {
+      "horizontal_vane": { "default": "mdi:arrow-left-right" }
+    },
+    "sensor": {
+      "last_command": { "default": "mdi:remote" },
+      "last_handset_signal": { "default": "mdi:remote-tv" }
+    },
+    "switch": {
+      "econo_cool": { "default": "mdi:leaf" },
+      "night_mode": { "default": "mdi:weather-night" }
+    }
+  }
+}

@@ -1,0 +1,7 @@
+broadlink-async==1.4.1
+habluetooth==7.2.1
+infrared-protocols==10.9.0
+mypy==2.5.0
+pytest-cov==7.1.0
+pytest-homeassistant==2026.12.3
+ruff==0.17.8

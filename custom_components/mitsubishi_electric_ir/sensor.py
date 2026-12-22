@@ -1,0 +1,89 @@
+"""Times of the last signals to and from the air conditioner's handset."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import override
+
+from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
+from homeassistant.components.sensor import (
+    RestoreSensor,
+    SensorDeviceClass,
+    SensorEntityDescription,
+)
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from .const import DOMAIN
+from .device import AirConditioner, MitsubishiConfigEntry
+from .entity import MitsubishiEntity
+
+PARALLEL_UPDATES = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class TimeDescription(SensorEntityDescription):
+    """Describes a time that the air conditioner object keeps."""
+
+    value: Callable[[AirConditioner], datetime | None]
+
+
+LAST_COMMAND = TimeDescription(
+    key="last_command",
+    device_class=SensorDeviceClass.TIMESTAMP,
+    entity_category=EntityCategory.DIAGNOSTIC,
+    value=lambda ac: ac.last_command,
+)
+LAST_HANDSET_SIGNAL = TimeDescription(
+    key="last_handset_signal",
+    device_class=SensorDeviceClass.TIMESTAMP,
+    entity_category=EntityCategory.DIAGNOSTIC,
+    value=lambda ac: ac.last_handset_signal,
+)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: MitsubishiConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Add the times that this setup can know."""
+    sensors = [TimeSensor(entry, LAST_COMMAND)]
+    handset = TimeSensor(entry, LAST_HANDSET_SIGNAL)
+    if entry.runtime_data.receiver is not None:
+        sensors.append(handset)
+    elif left_over := er.async_get(hass).async_get_entity_id(
+        SENSOR_DOMAIN, DOMAIN, str(handset.unique_id)
+    ):
+        er.async_get(hass).async_remove(left_over)
+    async_add_entities(sensors)
+
+
+class TimeSensor(MitsubishiEntity, RestoreSensor):
+    """A time that survives a restart."""
+
+    entity_description: TimeDescription
+
+    def __init__(
+        self, entry: MitsubishiConfigEntry, description: TimeDescription
+    ) -> None:
+        """Show one of the times."""
+        super().__init__(entry, description.key)
+        self.entity_description = description
+        self._restored: datetime | None = None
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Restore the time from before the restart."""
+        await super().async_added_to_hass()
+        saved = await self.async_get_last_sensor_data()
+        if saved is not None and isinstance(saved.native_value, datetime):
+            self._restored = saved.native_value
+
+    @property
+    @override
+    def native_value(self) -> datetime | None:
+        """Return the time."""
+        return self.entity_description.value(self._ac) or self._restored
