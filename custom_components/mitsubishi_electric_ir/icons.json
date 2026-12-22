@@ -1,6 +1,7 @@
 {
   "entity": {
     "button": {
+      "cancel_timers": { "default": "mdi:timer-cancel-outline" },
       "powerful": { "default": "mdi:rocket-launch" }
     },
     "climate": {
@@ -23,12 +24,18 @@
         }
       }
     },
+    "number": {
+      "turn_back_on_after": { "default": "mdi:timer-play-outline" },
+      "turn_off_after": { "default": "mdi:timer-stop-outline" }
+    },
     "select": {
       "horizontal_vane": { "default": "mdi:arrow-left-right" }
     },
     "sensor": {
       "last_command": { "default": "mdi:remote" },
-      "last_handset_signal": { "default": "mdi:remote-tv" }
+      "last_handset_signal": { "default": "mdi:remote-tv" },
+      "turns_back_on_at": { "default": "mdi:clock-start" },
+      "turns_off_at": { "default": "mdi:clock-end" }
     },
     "switch": {
       "econo_cool": { "default": "mdi:leaf" },

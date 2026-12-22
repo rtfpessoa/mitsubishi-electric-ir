@@ -1,9 +1,12 @@
 """Fixtures for the Mitsubishi Electric IR tests."""
 
+import asyncio
 import base64
+from collections.abc import Callable
 from typing import Any
 
 import pytest
+from homeassistant.components.infrared import InfraredReceivedSignal
 from homeassistant.core import HomeAssistant
 from infrared_protocols.commands.mitsubishi import MitsubishiCommand
 from pytest_homeassistant.common import MockConfigEntry
@@ -34,6 +37,11 @@ TICK_US = 1_000_000 / 32768
 @pytest.fixture(autouse=True)
 def _enable_custom_integrations(enable_custom_integrations: None) -> None:
     """Let Home Assistant load integrations from custom_components."""
+
+
+@pytest.fixture(autouse=True)
+def _keep_storage_in_memory(hass_storage: dict[str, Any]) -> None:
+    """Keep the settings file away from the disk."""
 
 
 def unpack(packet: bytes) -> list[int]:
@@ -122,3 +130,48 @@ async def setup_with_receiver(
     )
     await set_up(hass, entry)
     return mock_infrared_emitter_entity
+
+
+class SlowEmitter:
+    """Holds every send until released, like a Broadlink on bad Wi-Fi."""
+
+    def __init__(self) -> None:
+        """Start blocked."""
+        self.started: list[MitsubishiCommand] = []
+        self.running = 0
+        self.most_running = 0
+        self.gate = asyncio.Event()
+
+    async def send(self, command: MitsubishiCommand) -> None:
+        """Wait for the gate."""
+        self.started.append(command)
+        self.running += 1
+        self.most_running = max(self.most_running, self.running)
+        await self.gate.wait()
+        self.running -= 1
+
+
+@pytest.fixture
+def slow(
+    setup_with_receiver: MockInfraredEmitterEntity, monkeypatch: pytest.MonkeyPatch
+) -> SlowEmitter:
+    """Make the emitter slow."""
+    emitter = SlowEmitter()
+    monkeypatch.setattr(setup_with_receiver, "async_send_command", emitter.send)
+    return emitter
+
+
+async def until(condition: Callable[[], object]) -> None:
+    """Let the loop run until the condition holds. The clock may be frozen."""
+    for _ in range(10_000):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    pytest.fail("The condition never held")
+
+
+def hear(receiver: MockInfraredReceiverEntity, command: MitsubishiCommand) -> None:
+    """Make the receiver hear a frame."""
+    receiver._handle_received_signal(
+        InfraredReceivedSignal(timings=command.get_raw_timings())
+    )

@@ -46,6 +46,10 @@ Select Configure on the integration entry.
 | Entity | What it does | Enabled |
 |---|---|---|
 | Thermostat | Off, heat/cool, cool, heat, dry and fan only. 16 to 31 °C. Fan speed. Vertical vane from 1 (highest) to 5 (lowest), auto or swing | Yes |
+| Turn off after | Hours until a timer turns the unit off. See [Timers](#timers) | Yes |
+| Turn back on after | Hours until a timer turns it back on. See [Timers](#timers) | Yes |
+| Turns off at, Turns back on at | When the running timer ends | Yes |
+| Cancel timers | Stops the running timer and keeps both settings | Yes |
 | Last command | When Home Assistant last sent a command | Yes |
 | Last handset signal | When the handset was last heard. Needs a receiver | Yes |
 | Horizontal vane | Moves the left and right vane | No |
@@ -54,6 +58,23 @@ Select Configure on the integration entry.
 | Powerful | Starts Powerful mode once. The unit ends it by itself | No |
 
 The entities that start disabled depend on the model. Enable the ones your handset has a button for on the device page.
+
+## Timers
+
+Both settings go from 0 to 12 hours. 0 means never, which is the default. They apply to every run until you change them.
+
+- Turn off after starts when Home Assistant turns the unit on. Changing the temperature, mode, fan or vane does not restart it.
+- Turn back on after starts when Turn off after has turned the unit off. It does nothing on its own.
+- With both set, the unit keeps switching off and on until you turn it off in Home Assistant or press Cancel timers.
+- Turning the unit off cancels both timers.
+- Changing the setting of a running timer restarts it from that moment. Changing Turn off after while the unit is on also starts it when it was not running, for example after Cancel timers.
+
+The timers run in Home Assistant, not in the air conditioner. They survive a restart. If the unit cannot be turned off on time, because Home Assistant or the emitter is offline, Off is sent as soon as possible. If it cannot be turned back on within 10 minutes of the planned time, it stays off.
+
+Without a receiver, Home Assistant does not hear the handset:
+
+- A unit that was started with the handset is not timed.
+- A unit that was stopped with the handset can be started again by Turn back on after. Turn it off in Home Assistant instead, or press Cancel timers.
 
 ## How the state is updated
 
@@ -78,36 +99,37 @@ automation:
         entity_id: binary_sensor.living_room_window
         to: "on"
         for: "00:02:00"
-    conditions:
-      - condition: not
-        conditions:
-          - condition: state
-            entity_id: climate.mitsubishi_ac
-            state: "off"
     actions:
       - action: climate.turn_off
         target:
           entity_id: climate.mitsubishi_ac
 ```
 
+Leave out a condition that the thermostat is on. It is also off while Turn back on after waits, and Off has to reach the integration to cancel that timer.
+
 ## Known limitations
 
 - The air conditioner never answers over infrared. Home Assistant shows what was sent, not what the unit did. A command that did not reach the unit still counts as sent.
 - Without a receiver, handset changes are not seen.
 - A Broadlink remote can send, but it cannot listen all the time, so it does not replace a receiver.
+- While the emitter is offline, the thermostat is unavailable and Home Assistant skips Off for it without an error. A waiting Turn back on after timer then keeps running. Press Cancel timers to stop it, which works without the emitter.
 - Temperature, fan, vane and program changes made while the unit is off are sent the next time it turns on.
 - Dry and fan-only modes have no target temperature. The thermostat keeps showing the last one, which returns with the next mode that uses it.
 - Econo cool, Night mode and Powerful come from the infrared library that ships with Home Assistant. They were not checked against a captured handset.
-- Every command carries all settings. Timers are not supported, so a command from Home Assistant may clear a timer that was set on the handset.
+- Every command carries all settings. The timers of the handset are not supported, so a command from Home Assistant may clear one that was set there. Use the [timers](#timers) of this integration instead.
 
 ## Troubleshooting
 
 - The unit does not react: check that the emitter has a clear view of it, then send Off, which is always transmitted. If the emitter works for other devices, compare your handset with the frame under Supported devices.
 - Handset presses are not followed: check that Last handset signal changes when you press a button near the receiver.
-- The entities are unavailable: the emitter is offline.
+- The thermostat, switches, vane and Powerful are unavailable: the emitter is offline. The timer settings, the times and Cancel timers keep working.
 - The integration reports that the emitter no longer exists: set the emitter up again, or select Reconfigure and choose another one.
 
 To report a problem, download the diagnostics from the menu of the integration entry and attach them to an [issue](https://github.com/rtfpessoa/mitsubishi-electric-ir/issues). They contain entity names, the assumed settings and the last infrared frames.
+
+## Going back to an older version
+
+Versions before 0.3.0 do not know the timers and leave their file behind. Delete `/config/.storage/mitsubishi_electric_ir.<entry id>` after installing one and restarting Home Assistant. Otherwise a later update continues with the old settings and may switch the unit right away.
 
 ## Removal
 

@@ -104,6 +104,7 @@ async def test_should_describe_state_in_diagnostics(
             "wide_vane": "center",
             "program": "none",
         },
+        "timers": {"off_after": 0, "on_after": 0, "next": None},
         "last_frame_sent": "23cb260100201806364000000000000000c9",
         "last_frame_heard": None,
     }

@@ -33,6 +33,9 @@
   },
   "entity": {
     "button": {
+      "cancel_timers": {
+        "name": "Cancel timers"
+      },
       "powerful": {
         "name": "Powerful"
       }
@@ -64,6 +67,14 @@
         }
       }
     },
+    "number": {
+      "turn_back_on_after": {
+        "name": "Turn back on after"
+      },
+      "turn_off_after": {
+        "name": "Turn off after"
+      }
+    },
     "select": {
       "horizontal_vane": {
         "name": "Horizontal vane",
@@ -84,6 +95,12 @@
       },
       "last_handset_signal": {
         "name": "Last handset signal"
+      },
+      "turns_back_on_at": {
+        "name": "Turns back on at"
+      },
+      "turns_off_at": {
+        "name": "Turns off at"
       }
     },
     "switch": {

@@ -10,6 +10,7 @@ from infrared_protocols.commands.mitsubishi import MitsubishiPreset
 from .device import MitsubishiConfigEntry
 from .entity import MitsubishiControl
 
+# Turning a program off first looks at the running one, so it waits for the other switch.
 PARALLEL_UPDATES = 1
 
 SWITCHES = {

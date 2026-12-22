@@ -10,7 +10,8 @@ from .ac_state import WIDE_VANES
 from .device import MitsubishiConfigEntry
 from .entity import MitsubishiControl
 
-PARALLEL_UPDATES = 1
+# The air conditioner puts the commands of all platforms in order.
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(

@@ -21,6 +21,7 @@ async def async_get_config_entry_diagnostics(
     ac = entry.runtime_data
     return report | {
         "settings": ac.state.as_dict(),
+        "timers": ac.timers.as_dict(),
         "last_frame_sent": ac.last_frame_sent and ac.last_frame_sent.hex(),
         "last_frame_heard": ac.last_frame_heard and ac.last_frame_heard.hex(),
     }

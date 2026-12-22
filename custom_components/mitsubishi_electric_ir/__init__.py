@@ -13,11 +13,17 @@ from .const import (
     CONF_TEMPERATURE_SENSOR,
     DOMAIN,
 )
-from .device import AirConditioner, MitsubishiConfigEntry, async_entity_exists
+from .device import (
+    AirConditioner,
+    MitsubishiConfigEntry,
+    async_entity_exists,
+    settings_file,
+)
 
 PLATFORMS = [
     Platform.BUTTON,
     Platform.CLIMATE,
+    Platform.NUMBER,
     Platform.SELECT,
     Platform.SENSOR,
     Platform.SWITCH,
@@ -33,9 +39,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: MitsubishiConfigEntry) -
             translation_key="emitter_missing",
             translation_placeholders={"entity": emitter},
         )
-    entry.runtime_data = AirConditioner(hass, entry)
+    ac = entry.runtime_data = AirConditioner(hass, entry)
+    await ac.async_load()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.runtime_data.async_follow_handset())
+    ac.async_start()
     _follow_linked_entities(hass, entry)
     return True
 
@@ -45,7 +52,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: MitsubishiConfigEntry) 
     ac = entry.runtime_data
     async with ac.send_lock:
         ac.unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+        if ac.unloaded:
+            await ac.async_stop()
     return ac.unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: MitsubishiConfigEntry) -> None:
+    """Forget the settings and timers."""
+    await settings_file(hass, entry.entry_id).async_remove()
 
 
 @callback

@@ -1,13 +1,12 @@
 """Tests for what happens while a command is still being sent."""
 
 import asyncio
-from collections.abc import Callable
 
 import pytest
-from homeassistant.components.infrared import InfraredReceivedSignal
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.setup import async_setup_component
 from infrared_protocols.commands.mitsubishi import (
     MitsubishiCommand,
     MitsubishiFanSpeed,
@@ -19,51 +18,14 @@ from pytest_homeassistant.components.infrared.common import (
     MockInfraredReceiverEntity,
 )
 
-from .conftest import CLIMATE, HANDSET_SENSOR, call_climate
-
-
-class SlowEmitter:
-    """Holds every send until released, like a Broadlink on bad Wi-Fi."""
-
-    def __init__(self) -> None:
-        """Start blocked."""
-        self.started: list[MitsubishiCommand] = []
-        self.running = 0
-        self.most_running = 0
-        self.gate = asyncio.Event()
-
-    async def send(self, command: MitsubishiCommand) -> None:
-        """Wait for the gate."""
-        self.started.append(command)
-        self.running += 1
-        self.most_running = max(self.most_running, self.running)
-        await self.gate.wait()
-        self.running -= 1
-
-
-@pytest.fixture
-def slow(
-    setup_with_receiver: MockInfraredEmitterEntity, monkeypatch: pytest.MonkeyPatch
-) -> SlowEmitter:
-    """Make the emitter slow."""
-    emitter = SlowEmitter()
-    monkeypatch.setattr(setup_with_receiver, "async_send_command", emitter.send)
-    return emitter
-
-
-async def until(condition: Callable[[], object]) -> None:
-    """Let the loop run until the condition holds."""
-    async with asyncio.timeout(5):
-        while not condition():
-            await asyncio.sleep(0)
-
-
-def hear(receiver: MockInfraredReceiverEntity, command: MitsubishiCommand) -> None:
-    """Make the receiver hear a frame."""
-    receiver._handle_received_signal(
-        InfraredReceivedSignal(timings=command.get_raw_timings())
-    )
-
+from .conftest import (
+    CLIMATE,
+    HANDSET_SENSOR,
+    SlowEmitter,
+    call_climate,
+    hear,
+    until,
+)
 
 HEAT_26 = MitsubishiCommand(mode=MitsubishiMode.HEAT, temperature=26)
 
@@ -127,6 +89,36 @@ async def test_should_send_one_command_at_a_time(
     assert len(slow.started) == 2
     assert slow.started[-1].state.mode is MitsubishiMode.HEAT
     assert slow.started[-1].horizontal_position == 1
+
+
+@pytest.mark.parametrize(
+    "order", [("night_mode", "econo_cool"), ("econo_cool", "night_mode")]
+)
+async def test_should_keep_program_when_a_scene_swaps_it(
+    hass: HomeAssistant, slow: SlowEmitter, order: tuple[str, str]
+) -> None:
+    """A scene sets both switches at once. The one it ends must not end the other."""
+    econo, night = "switch.mitsubishi_ac_econo_cool", "switch.mitsubishi_ac_night_mode"
+    states = {econo: "off", night: "on"}
+    entities = {f"switch.mitsubishi_ac_{key}": "" for key in order}
+    scene = {"name": "Sleep", "entities": {name: states[name] for name in entities}}
+    assert await async_setup_component(hass, "scene", {"scene": [scene]})
+    await hass.async_block_till_done()
+    slow.gate.set()
+    await call_climate(hass, "set_temperature", temperature=20, hvac_mode="cool")
+    await hass.services.async_call("switch", "turn_on", {"entity_id": econo}, True)
+    assert hass.states.get(econo).state == "on"
+    slow.gate.clear()
+    apply = hass.async_create_task(
+        hass.services.async_call("scene", "turn_on", {"entity_id": "scene.sleep"}, True)
+    )
+    await until(lambda: slow.running)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    slow.gate.set()
+    await apply
+    assert hass.states.get(night).state == "on"
+    assert hass.states.get(econo).state == "off"
 
 
 async def test_should_remember_settings_when_reloaded_during_a_send(

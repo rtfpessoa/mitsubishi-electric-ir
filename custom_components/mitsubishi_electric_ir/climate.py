@@ -25,7 +25,8 @@ from .const import CONF_HUMIDITY_SENSOR, CONF_TEMPERATURE_SENSOR
 from .device import MitsubishiConfigEntry
 from .entity import MitsubishiControl
 
-PARALLEL_UPDATES = 1
+# The air conditioner puts the commands of all platforms in order.
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
@@ -74,10 +75,12 @@ class MitsubishiElectricAc(MitsubishiControl, RestoreEntity, ClimateEntity):
 
     @override
     async def async_added_to_hass(self) -> None:
-        """Restore the settings, since infrared cannot read them back."""
+        """Restore the settings when an older version saved them here."""
         await super().async_added_to_hass()
-        if (saved := await self.async_get_last_extra_data()) and (
-            state := AcState.from_dict(saved.as_dict())
+        if (
+            self._ac.needs_restore
+            and (saved := await self.async_get_last_extra_data())
+            and (state := AcState.from_dict(saved.as_dict()))
         ):
             self._ac.async_update(state)
         if sensors := [
@@ -91,7 +94,7 @@ class MitsubishiElectricAc(MitsubishiControl, RestoreEntity, ClimateEntity):
     @property
     @override
     def extra_restore_state_data(self) -> AcState:
-        """Return the settings to save for the next restart."""
+        """Save them here too, so that an older version can still go on."""
         return self._ac.state
 
     @callback
