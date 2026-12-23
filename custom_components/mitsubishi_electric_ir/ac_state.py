@@ -46,12 +46,11 @@ WIDE_VANES = {
     "split": 8,
     SWING: 12,
 }
-# Powerful is missing because the unit ends it by itself.
-PROGRAMS = (
-    MitsubishiPreset.NONE,
-    MitsubishiPreset.ECONO_COOL,
-    MitsubishiPreset.NIGHT,
-)
+# Byte 14 has one bit per program, so both can run at once.
+ECONO_COOL_BIT = 0x20
+NIGHT_MODE_BIT = 0x40
+# The part of byte 9 that makes the unit beep.
+BEEP_BITS = 0xC0
 
 _MODES_WITHOUT_TARGET = (HVACMode.DRY, HVACMode.FAN_ONLY)
 _MODE_NAMES: dict[MitsubishiMode | None, HVACMode] = {v: k for k, v in MODES.items()}
@@ -63,18 +62,31 @@ _WIDE_VANE_NAMES = {v: k for k, v in WIDE_VANES.items()}
 class HandsetCommand(MitsubishiCommand):
     """A frame that follows captured handsets where the library does not.
 
-    They pause for less time between the two copies, and they clear the low half
-    of byte 8 in fan-only mode.
+    They pause for less time between the two copies, clear the low half of byte 8
+    in fan-only mode, and start Econo cool and Night mode with other bits.
     """
 
     REPEAT_GAP = 12_800
 
-    def __init__(self, *, mode: MitsubishiMode, **settings: Any) -> None:
+    def __init__(
+        self,
+        *,
+        mode: MitsubishiMode,
+        econo_cool: bool,
+        night_mode: bool,
+        **settings: Any,
+    ) -> None:
         """Build the frame."""
         super().__init__(mode=mode, **settings)
+        body = bytearray(self.data[:-1])
         if mode is MitsubishiMode.FAN_ONLY:
-            body = bytes([*self.data[:8], self.data[8] & 0xF0, *self.data[9:-1]])
-            self.data = bytes([*body, self.checksum(body)])
+            body[8] &= 0xF0
+        if econo_cool:
+            body[14] |= ECONO_COOL_BIT
+        if night_mode:
+            body[14] |= NIGHT_MODE_BIT
+            body[9] &= ~BEEP_BITS
+        self.data = bytes([*body, self.checksum(bytes(body))])
 
 
 def decode(timings: list[int]) -> MitsubishiCommand | None:
@@ -103,7 +115,8 @@ class AcState(ExtraStoredData):
     fan: str = "auto"
     vane: str = "auto"
     wide_vane: str = "center"
-    program: MitsubishiPreset = MitsubishiPreset.NONE
+    econo_cool: bool = False
+    night_mode: bool = False
 
     @override
     def as_dict(self) -> dict[str, Any]:
@@ -124,14 +137,14 @@ class AcState(ExtraStoredData):
                 "fan": str(fan),
                 "vane": str(vane),
                 "wide_vane": str(wide_vane),
-                "program": str(program),
+                "econo_cool": bool(econo_cool),
+                "night_mode": bool(night_mode),
             } if (
                 mode in MODES
                 and MIN_TEMP <= temperature <= MAX_TEMP
                 and fan in FANS
                 and vane in VANES
                 and wide_vane in WIDE_VANES
-                and program in PROGRAMS
             ):
                 return cls(
                     power=power,
@@ -140,26 +153,22 @@ class AcState(ExtraStoredData):
                     fan=fan,
                     vane=vane,
                     wide_vane=wide_vane,
-                    program=MitsubishiPreset(program),
+                    econo_cool=econo_cool,
+                    night_mode=night_mode,
                 )
         return None
 
     def changed(self, **changes: Any) -> Self:
-        """Return the settings after a change, ending a program that rules it out."""
-        if changes.get("program") is MitsubishiPreset.ECONO_COOL:
-            changes["mode"] = HVACMode.COOL
-        elif "program" not in changes and self._ends_program(changes):
-            changes["program"] = MitsubishiPreset.NONE
-        return replace(self, **changes)
+        """Return the settings after a change.
 
-    def _ends_program(self, changes: dict[str, Any]) -> bool:
-        """Return whether the running program cannot carry these changes."""
-        match self.program:
-            case MitsubishiPreset.ECONO_COOL:
-                return "mode" in changes and changes["mode"] is not HVACMode.COOL
-            case MitsubishiPreset.NIGHT:
-                return "fan" in changes or "vane" in changes
-        return False
+        Econo cool only runs in cool mode and moves the vane itself, so another
+        mode or a vane position ends it.
+        """
+        if changes.get("econo_cool"):
+            changes["mode"] = HVACMode.COOL
+        elif "vane" in changes or changes.get("mode", self.mode) != HVACMode.COOL:
+            changes["econo_cool"] = False
+        return replace(self, **changes)
 
     def heard(self, command: MitsubishiCommand) -> Self:
         """Return the settings after the handset sent a frame.
@@ -171,20 +180,15 @@ class AcState(ExtraStoredData):
             self,
             power=bool(frame.power),
             mode=_MODE_NAMES[frame.mode],
+            fan=_FAN_NAMES[frame.fan],
+            vane=_VANE_NAMES.get(command.vertical_position, self.vane),
             wide_vane=_WIDE_VANE_NAMES.get(command.horizontal_position, self.wide_vane),
-            program=(
-                command.preset if command.preset in PROGRAMS else MitsubishiPreset.NONE
-            ),
+            econo_cool=bool(command.data[14] & ECONO_COOL_BIT),
+            night_mode=bool(command.data[14] & NIGHT_MODE_BIT),
         )
         if frame.temperature is not None and state.mode not in _MODES_WITHOUT_TARGET:
             state = replace(state, temperature=min(frame.temperature, MAX_TEMP))
-        if state.program is MitsubishiPreset.NIGHT:
-            return state
-        return replace(
-            state,
-            fan=_FAN_NAMES[frame.fan],
-            vane=_VANE_NAMES.get(command.vertical_position, self.vane),
-        )
+        return state
 
     def to_command(self, *, powerful: bool = False) -> MitsubishiCommand:
         """Return the frame that carries these settings."""
@@ -198,5 +202,7 @@ class AcState(ExtraStoredData):
             vertical_position=VANES[self.vane],
             swing_h=self.wide_vane == SWING,
             horizontal_position=WIDE_VANES[self.wide_vane],
-            preset=MitsubishiPreset.POWERFUL if powerful else self.program,
+            preset=MitsubishiPreset.POWERFUL if powerful else MitsubishiPreset.NONE,
+            econo_cool=self.econo_cool,
+            night_mode=self.night_mode,
         )

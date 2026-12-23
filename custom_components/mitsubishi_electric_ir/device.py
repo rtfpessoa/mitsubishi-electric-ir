@@ -28,7 +28,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
-from infrared_protocols.commands.mitsubishi import MitsubishiCommand, MitsubishiPreset
+from infrared_protocols.commands.mitsubishi import MitsubishiCommand
 
 from .ac_state import FANS, AcState, decode
 from .const import (
@@ -180,7 +180,7 @@ class AirConditioner:
                 raise ServiceValidationError(
                     translation_domain=DOMAIN, translation_key="powerful_needs_power"
                 )
-            state = self.state.changed(program=MitsubishiPreset.NONE)
+            state = self.state.changed(econo_cool=False)
             await self.async_apply(state, state.to_command(powerful=True), context)
             self.async_notify()
 

@@ -213,7 +213,7 @@ async def test_should_follow_emitter_availability(
 
 # What version 0.1.0 saved.
 SAVED = {"power": True, "mode": "heat", "temperature": 19, "fan": "3", "vane": "swing"}
-SAVED_NOW = SAVED | {"wide_vane": "center", "program": "none"}
+SAVED_NOW = SAVED | {"wide_vane": "center", "econo_cool": False, "night_mode": False}
 
 
 @pytest.mark.parametrize(
@@ -226,7 +226,10 @@ SAVED_NOW = SAVED | {"wide_vane": "center", "program": "none"}
         (SAVED | {"fan": "9"}, "off", 22, "auto", "auto", "cool"),
         (SAVED | {"vane": "9"}, "off", 22, "auto", "auto", "cool"),
         (SAVED | {"wide_vane": "up"}, "off", 22, "auto", "auto", "cool"),
-        (SAVED | {"program": "powerful"}, "off", 22, "auto", "auto", "cool"),
+        (SAVED | {"econo_cool": "on"}, "off", 22, "auto", "auto", "cool"),
+        (SAVED | {"night_mode": None}, "off", 22, "auto", "auto", "cool"),
+        # Version 0.3.0 saved one program by name.
+        (SAVED | {"program": "night"}, "heat", 19, "3", "swing", "heat"),
         (SAVED_NOW | {"temperature": 19.5}, "heat", 19.5, "3", "swing", "heat"),
         ({}, "off", 22, "auto", "auto", "cool"),
     ],

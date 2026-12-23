@@ -94,10 +94,10 @@ async def test_should_send_one_command_at_a_time(
 @pytest.mark.parametrize(
     "order", [("night_mode", "econo_cool"), ("econo_cool", "night_mode")]
 )
-async def test_should_keep_program_when_a_scene_swaps_it(
+async def test_should_apply_both_switches_when_a_scene_swaps_them(
     hass: HomeAssistant, slow: SlowEmitter, order: tuple[str, str]
 ) -> None:
-    """A scene sets both switches at once. The one it ends must not end the other."""
+    """A scene sets both switches at once. Neither may undo the other."""
     econo, night = "switch.mitsubishi_ac_econo_cool", "switch.mitsubishi_ac_night_mode"
     states = {econo: "off", night: "on"}
     entities = {f"switch.mitsubishi_ac_{key}": "" for key in order}

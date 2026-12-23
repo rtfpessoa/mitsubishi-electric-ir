@@ -53,8 +53,8 @@ Select Configure on the integration entry.
 | Last command | When Home Assistant last sent a command | Yes |
 | Last handset signal | When the handset was last heard. Needs a receiver | Yes |
 | Horizontal vane | Moves the left and right vane | No |
-| Econo cool | Runs the Econo cool program. It switches to cool mode, and leaving cool mode ends it | No |
-| Night mode | Runs the night program. Changing the fan or the vertical vane ends it | No |
+| Econo cool | Saves energy by adjusting the target temperature and moving the vertical vane. It switches to cool mode. Leaving cool mode or choosing a vane position ends it | No |
+| Night mode | Dims the indicator light, silences most beeps and makes the outdoor unit quieter | No |
 | Powerful | Starts Powerful mode once. The unit ends it by itself | No |
 
 The entities that start disabled depend on the model. Enable the ones your handset has a button for on the device page.
@@ -115,7 +115,7 @@ Leave out a condition that the thermostat is on. It is also off while Turn back 
 - While the emitter is offline, the thermostat is unavailable and Home Assistant skips Off for it without an error. A waiting Turn back on after timer then keeps running. Press Cancel timers to stop it, which works without the emitter.
 - Temperature, fan, vane and program changes made while the unit is off are sent the next time it turns on.
 - Dry and fan-only modes have no target temperature. The thermostat keeps showing the last one, which returns with the next mode that uses it.
-- Econo cool, Night mode and Powerful come from the infrared library that ships with Home Assistant. They were not checked against a captured handset.
+- Powerful comes from the infrared library that ships with Home Assistant. It works on the unit this was tested on, but was not compared with a captured handset.
 - Every command carries all settings. The timers of the handset are not supported, so a command from Home Assistant may clear one that was set there. Use the [timers](#timers) of this integration instead.
 
 ## Troubleshooting

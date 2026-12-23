@@ -948,7 +948,8 @@ async def test_should_save_everything_at_once(
             "fan": "auto",
             "vane": "auto",
             "wide_vane": "center",
-            "program": "none",
+            "econo_cool": False,
+            "night_mode": False,
         },
         "timers": {
             "off_after": 1,

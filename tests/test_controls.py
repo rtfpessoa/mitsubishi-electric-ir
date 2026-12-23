@@ -8,6 +8,7 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from infrared_protocols.commands.mitsubishi import (
+    MitsubishiFanSpeed,
     MitsubishiMode,
     MitsubishiPreset,
 )
@@ -25,6 +26,10 @@ ECONO = "switch.mitsubishi_ac_econo_cool"
 NIGHT = "switch.mitsubishi_ac_night_mode"
 VANE = "select.mitsubishi_ac_horizontal_vane"
 POWERFUL = "button.mitsubishi_ac_powerful"
+
+# Byte 14 of a frame has one bit per program.
+ECONO_BIT = 0x20
+NIGHT_BIT = 0x40
 
 
 async def switch(hass: HomeAssistant, entity_id: str, *, on: bool) -> None:
@@ -67,49 +72,72 @@ async def test_should_switch_econo_cool(
     await call_climate(hass, "set_hvac_mode", hvac_mode="heat")
     await switch(hass, ECONO, on=True)
     command = sent(setup)[-1]
-    assert command.preset is MitsubishiPreset.ECONO_COOL
+    assert command.data[14] == ECONO_BIT
     assert command.state.mode is MitsubishiMode.COOL
     assert hass.states.get(CLIMATE).state == "cool"
     assert hass.states.get(ECONO).state == "on"
     await call_climate(hass, "set_hvac_mode", hvac_mode="cool")
     assert hass.states.get(ECONO).state == "on"
     await call_climate(hass, "set_hvac_mode", hvac_mode="dry")
-    assert sent(setup)[-1].preset is MitsubishiPreset.NONE
+    assert sent(setup)[-1].data[14] == 0
     assert hass.states.get(ECONO).state == "off"
 
 
-async def test_should_run_one_program_at_a_time(
+async def test_should_match_captured_handset_programs(
     hass: HomeAssistant, setup: MockInfraredEmitterEntity
 ) -> None:
-    """A frame carries one program."""
+    """The owner's handset sent these frames, and the unit followed both."""
+    await call_climate(hass, "set_temperature", temperature=24, hvac_mode="cool")
+    await switch(hass, ECONO, on=True)
+    assert sent(setup)[-1].data.hex() == "23cb260100201808364000000000200000eb"
+    await switch(hass, NIGHT, on=True)
+    assert sent(setup)[-1].data.hex() == "23cb260100201808360000000000600000eb"
+
+
+async def test_should_run_both_programs_together(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
+) -> None:
+    """Each switch changes its own program only."""
     await call_climate(hass, "set_hvac_mode", hvac_mode="cool")
     await switch(hass, ECONO, on=True)
     await switch(hass, NIGHT, on=True)
-    assert sent(setup)[-1].preset is MitsubishiPreset.NIGHT
-    assert hass.states.get(ECONO).state == "off"
-    # Turning off a program that is not running must leave the other one alone.
+    assert (hass.states.get(ECONO).state, hass.states.get(NIGHT).state) == ("on", "on")
     await switch(hass, ECONO, on=False)
-    assert hass.states.get(NIGHT).state == "on"
+    assert sent(setup)[-1].data[14] == NIGHT_BIT
+    assert (hass.states.get(ECONO).state, hass.states.get(NIGHT).state) == ("off", "on")
     await switch(hass, NIGHT, on=False)
-    assert sent(setup)[-1].preset is MitsubishiPreset.NONE
-
-
-@pytest.mark.parametrize(
-    ("action", "data"),
-    [("set_fan_mode", {"fan_mode": "3"}), ("set_swing_mode", {"swing_mode": "2"})],
-)
-async def test_should_end_night_mode_when_fan_or_vane_changes(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    action: str,
-    data: dict[str, str],
-) -> None:
-    """Night frames cannot carry a fan speed or a vane position."""
-    await call_climate(hass, "set_hvac_mode", hvac_mode="cool")
-    await switch(hass, NIGHT, on=True)
-    await call_climate(hass, action, **data)
+    assert sent(setup)[-1].data[14] == 0
     assert hass.states.get(NIGHT).state == "off"
-    assert sent(setup)[-1].preset is MitsubishiPreset.NONE
+
+
+async def test_should_end_econo_cool_when_vane_moves(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
+) -> None:
+    """Econo cool moves the vane itself, so choosing a position ends it."""
+    await call_climate(hass, "set_hvac_mode", hvac_mode="cool")
+    await switch(hass, ECONO, on=True)
+    await call_climate(hass, "set_fan_mode", fan_mode="3")
+    assert hass.states.get(ECONO).state == "on"
+    await call_climate(hass, "set_swing_mode", swing_mode="2")
+    assert hass.states.get(ECONO).state == "off"
+    assert sent(setup)[-1].data[14] == 0
+
+
+async def test_should_keep_fan_and_vane_in_night_mode(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
+) -> None:
+    """Night mode silences the beep and leaves the airflow alone."""
+    await call_climate(hass, "set_hvac_mode", hvac_mode="heat")
+    await switch(hass, NIGHT, on=True)
+    await call_climate(hass, "set_fan_mode", fan_mode="3")
+    await call_climate(hass, "set_swing_mode", swing_mode="2")
+    command = sent(setup)[-1]
+    assert command.data[14] == NIGHT_BIT
+    assert command.data[9] & 0xC0 == 0
+    assert command.state.fan is MitsubishiFanSpeed.LEVEL_3
+    assert command.vertical_position == 2
+    assert command.checksum(command.data[:-1]) == command.data[-1]
+    assert hass.states.get(NIGHT).state == "on"
 
 
 @pytest.mark.parametrize(
@@ -138,7 +166,7 @@ async def test_should_move_horizontal_vane(
 async def test_should_send_powerful_once(
     hass: HomeAssistant, setup: MockInfraredEmitterEntity
 ) -> None:
-    """Powerful keeps the settings, ends other programs and is not repeated."""
+    """Powerful keeps the settings, ends Econo cool and is not repeated."""
     await call_climate(hass, "set_temperature", temperature=20, hvac_mode="cool")
     await switch(hass, ECONO, on=True)
     await press_powerful(hass)
@@ -225,7 +253,7 @@ async def test_should_send_off_when_program_is_assumed_off(
     await call_climate(hass, "set_hvac_mode", hvac_mode="cool")
     await switch(hass, ECONO, on=False)
     assert len(sent(setup)) == 2
-    assert sent(setup)[-1].preset is MitsubishiPreset.NONE
+    assert sent(setup)[-1].data[14] == 0
 
 
 async def test_should_remove_handset_sensor_when_receiver_is_cleared(

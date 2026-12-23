@@ -127,26 +127,24 @@ async def test_should_keep_temperature_when_mode_has_none(
     assert state.attributes["temperature"] == 19
 
 
-async def test_should_show_program_from_handset(
-    hass: HomeAssistant, press: Press
+@pytest.mark.parametrize(
+    ("frame", "econo", "night"),
+    [
+        ("23cb260100201808364000000000000000cb", "off", "off"),
+        ("23cb260100201808364000000000200000eb", "on", "off"),
+        ("23cb260100201808360000000000600000eb", "on", "on"),
+    ],
+)
+async def test_should_show_programs_from_handset(
+    hass: HomeAssistant, press: Press, frame: str, econo: str, night: str
 ) -> None:
-    """Night frames have no fan or vane, so those keep their last values."""
-    press(
-        MitsubishiCommand(
-            mode=MitsubishiMode.COOL,
-            temperature=24,
-            fan=MitsubishiFanSpeed.LEVEL_3,
-            vertical_position=2,
-        ).get_raw_timings()
-    )
-    press(
-        MitsubishiCommand(
-            mode=MitsubishiMode.COOL, temperature=24, preset=MitsubishiPreset.NIGHT
-        ).get_raw_timings()
-    )
-    state = hass.states.get(CLIMATE)
-    assert hass.states.get("switch.mitsubishi_ac_night_mode").state == "on"
-    assert (state.attributes["fan_mode"], state.attributes["swing_mode"]) == ("3", "2")
+    """Both programs can run at once."""
+    command = MitsubishiCommand(mode=MitsubishiMode.COOL, temperature=24)
+    command.data = bytes.fromhex(frame)
+    press(command.get_raw_timings())
+    assert hass.states.get(CLIMATE).state == "cool"
+    assert hass.states.get("switch.mitsubishi_ac_econo_cool").state == econo
+    assert hass.states.get("switch.mitsubishi_ac_night_mode").state == night
 
 
 async def test_should_not_store_powerful_from_handset(
