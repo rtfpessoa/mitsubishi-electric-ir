@@ -105,7 +105,12 @@ async def test_should_describe_state_in_diagnostics(
             "econo_cool": False,
             "night_mode": False,
         },
-        "timers": {"off_after": 0, "on_after": 0, "next": None},
+        "timers": {
+            "off_after": 0,
+            "on_after": 0,
+            "wanted": {"off": None, "on": None},
+            "expected": {"off": None, "on": None},
+        },
         "last_frame_sent": "23cb260100201806364000000000000000c9",
         "last_frame_heard": None,
     }

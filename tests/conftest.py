@@ -2,12 +2,14 @@
 
 import asyncio
 import base64
+import math
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 from homeassistant.components.infrared import InfraredReceivedSignal
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from infrared_protocols.commands.mitsubishi import MitsubishiCommand
 from pytest_homeassistant.common import MockConfigEntry
 from pytest_homeassistant.components.infrared import (
@@ -141,6 +143,7 @@ class SlowEmitter:
         self.running = 0
         self.most_running = 0
         self.gate = asyncio.Event()
+        self.fails_from = math.inf
 
     async def send(self, command: MitsubishiCommand) -> None:
         """Wait for the gate."""
@@ -149,6 +152,8 @@ class SlowEmitter:
         self.most_running = max(self.most_running, self.running)
         await self.gate.wait()
         self.running -= 1
+        if len(self.started) > self.fails_from:
+            raise HomeAssistantError("RM4 mini offline")
 
 
 @pytest.fixture

@@ -1,4 +1,4 @@
-"""Times of the last signals and of the next automatic switch."""
+"""Times of the last signals and of the next switches by the timers."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -45,22 +45,16 @@ LAST_HANDSET_SIGNAL = TimeDescription(
 )
 
 
-def _next_switch(ac: AirConditioner, *, power: bool) -> datetime | None:
-    """Return when a timer turns the unit on or off, if one is running."""
-    switch = ac.timers.next
-    return switch.at if switch is not None and switch.power is power else None
-
-
 TIMERS = (
     TimeDescription(
         key="turns_off_at",
         device_class=SensorDeviceClass.TIMESTAMP,
-        value=lambda ac: _next_switch(ac, power=False),
+        value=lambda ac: ac.timers.expected.off,
     ),
     TimeDescription(
         key="turns_back_on_at",
         device_class=SensorDeviceClass.TIMESTAMP,
-        value=lambda ac: _next_switch(ac, power=True),
+        value=lambda ac: ac.timers.expected.on,
     ),
 )
 

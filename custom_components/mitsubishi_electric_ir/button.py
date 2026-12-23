@@ -7,7 +7,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .device import MitsubishiConfigEntry
-from .entity import MitsubishiControl, MitsubishiEntity
+from .entity import MitsubishiControl
 
 # The air conditioner puts the commands of all platforms in order.
 PARALLEL_UPDATES = 0
@@ -35,10 +35,10 @@ class PowerfulButton(MitsubishiControl, ButtonEntity):
         await self._ac.async_start_powerful(self._context)
 
 
-class CancelTimersButton(MitsubishiEntity, ButtonEntity):
-    """Stops the running timer. It works without the emitter."""
+class CancelTimersButton(MitsubishiControl, ButtonEntity):
+    """Clears the timers in the unit."""
 
     @override
     async def async_press(self) -> None:
         """Cancel both timers and keep their settings."""
-        self._ac.timers.async_cancel()
+        await self._ac.async_cancel_timers(self._context)

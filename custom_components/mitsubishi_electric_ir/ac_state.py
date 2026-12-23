@@ -51,6 +51,11 @@ ECONO_COOL_BIT = 0x20
 NIGHT_MODE_BIT = 0x40
 # The part of byte 9 that makes the unit beep.
 BEEP_BITS = 0xC0
+# Bytes 10 to 12 hold the time now, of the off timer and of the on timer, in steps
+# of ten minutes since midnight. Without the time now, the timers count from now.
+STEPS_PER_DAY = 144
+OFF_BYTE, ON_BYTE, TIMER_BYTE = 11, 12, 13
+ANY_TIMER_BIT, OFF_TIMER_BIT, ON_TIMER_BIT = 1, 2, 4
 
 _MODES_WITHOUT_TARGET = (HVACMode.DRY, HVACMode.FAN_ONLY)
 _MODE_NAMES: dict[MitsubishiMode | None, HVACMode] = {v: k for k, v in MODES.items()}
@@ -63,7 +68,8 @@ class HandsetCommand(MitsubishiCommand):
     """A frame that follows captured handsets where the library does not.
 
     They pause for less time between the two copies, clear the low half of byte 8
-    in fan-only mode, and start Econo cool and Night mode with other bits.
+    in fan-only mode, and start Econo cool and Night mode with other bits. The
+    library does not know the timers.
     """
 
     REPEAT_GAP = 12_800
@@ -74,6 +80,8 @@ class HandsetCommand(MitsubishiCommand):
         mode: MitsubishiMode,
         econo_cool: bool,
         night_mode: bool,
+        off_in: int,
+        on_in: int,
         **settings: Any,
     ) -> None:
         """Build the frame."""
@@ -86,6 +94,12 @@ class HandsetCommand(MitsubishiCommand):
         if night_mode:
             body[14] |= NIGHT_MODE_BIT
             body[9] &= ~BEEP_BITS
+        if off_in:
+            body[OFF_BYTE] = off_in
+            body[TIMER_BYTE] |= ANY_TIMER_BIT | OFF_TIMER_BIT
+        if on_in:
+            body[ON_BYTE] = on_in
+            body[TIMER_BYTE] |= ANY_TIMER_BIT | ON_TIMER_BIT
         self.data = bytes([*body, self.checksum(bytes(body))])
 
 
@@ -176,9 +190,12 @@ class AcState(ExtraStoredData):
         Settings the frame does not carry keep their last value.
         """
         frame = command.state
+        waits = (
+            command.data[TIMER_BYTE] & (OFF_TIMER_BIT | ON_TIMER_BIT) == ON_TIMER_BIT
+        )
         state = replace(
             self,
-            power=bool(frame.power),
+            power=bool(frame.power) and not waits,
             mode=_MODE_NAMES[frame.mode],
             fan=_FAN_NAMES[frame.fan],
             vane=_VANE_NAMES.get(command.vertical_position, self.vane),
@@ -190,11 +207,17 @@ class AcState(ExtraStoredData):
             state = replace(state, temperature=min(frame.temperature, MAX_TEMP))
         return state
 
-    def to_command(self, *, powerful: bool = False) -> MitsubishiCommand:
-        """Return the frame that carries these settings."""
+    def to_command(
+        self, *, powerful: bool = False, off_in: int = 0, on_in: int = 0
+    ) -> MitsubishiCommand:
+        """Return the frame with these settings, and timers in steps from now.
+
+        A frame that makes the unit wait for its on timer has the power on. With
+        the power off, the unit ignores the timer and stays off.
+        """
         has_target = self.mode not in _MODES_WITHOUT_TARGET
         return HandsetCommand(
-            power=self.power,
+            power=self.power or on_in > 0,
             mode=MODES[self.mode],
             temperature=self.temperature if has_target else FILLER_TEMP,
             fan=FANS[self.fan],
@@ -205,4 +228,6 @@ class AcState(ExtraStoredData):
             preset=MitsubishiPreset.POWERFUL if powerful else MitsubishiPreset.NONE,
             econo_cool=self.econo_cool,
             night_mode=self.night_mode,
+            off_in=off_in,
+            on_in=on_in,
         )

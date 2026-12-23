@@ -39,7 +39,7 @@ from .const import (
     FOUR_SPEEDS,
     THREE_SPEEDS,
 )
-from .timers import Timers
+from .timers import STEP_MINUTES, Switches, Timers
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ class AirConditioner:
         self._started = False
         # Before version 0.3.0 there was no file, only the thermostat's own copy.
         self.needs_restore = True
-        self.timers = Timers(hass, self)
+        self.timers = Timers(hass, self._async_switched)
 
     async def async_load(self) -> None:
         """Take over the settings and timers from the last run."""
@@ -106,11 +106,11 @@ class AirConditioner:
 
     @callback
     def async_start(self) -> None:
-        """Follow the handset and run the timers, once the entities are there."""
+        """Follow the handset and the timers, once the entities are there."""
         self.needs_restore = False
         self._started = True
         self._stop_following = self._async_follow_handset()
-        self.timers.async_start()
+        self.timers.async_follow()
         self.async_notify()
 
     async def async_stop(self) -> None:
@@ -144,6 +144,11 @@ class AirConditioner:
         self.state = state
 
     @callback
+    def _async_switched(self, power: bool) -> None:
+        """Assume that a timer in the unit has turned it on or off."""
+        self.async_update(replace(self.state, power=power))
+
+    @callback
     def async_notify(self) -> None:
         """Save, and tell the entities."""
         if self._started:
@@ -154,23 +159,62 @@ class AirConditioner:
     async def async_change(
         self, context: Context | None, *, send_when_off: bool = False, **changes: Any
     ) -> None:
-        """Send changed settings, and assume them only if sending worked."""
+        """Send changed settings, and assume them only if sending worked.
+
+        While the unit is off they are kept for the next start, unless it will
+        start by itself.
+        """
         power: bool | None = changes.get("power")
-        cancels = self.timers.cancels
+        # Commands that also carry a mode are often repeated by automations.
+        only_on = changes == {"power": True}
 
         async def change() -> None:
-            if power is False:
-                self.timers.async_cancel_back_on()
-                self.async_notify()
-            was_on = self.state.power
             state = self.state.changed(**changes)
-            command = state.to_command() if state.power or send_when_off else None
-            if await self.async_apply(state, command, context) and power is not None:
-                cancelled = self.timers.cancels != cancels
-                self.timers.async_switched(was_on=was_on, on=power, cancelled=cancelled)
+            switches = self.timers.wanted
+            if power is False:
+                switches = Switches()
+            elif power and (
+                not self.state.power
+                or (only_on and switches.settled(dt_util.utcnow())[1] is False)
+            ):
+                switches = self.timers.new_run(self.timers.after)
+            if state.power or send_when_off or switches.on is not None:
+                await self._async_apply(state, switches, context)
+            else:
+                self._assume(state)
             self.async_notify()
 
         await self.async_run(change)
+
+    async def async_set_timer(
+        self, context: Context | None, *, power: bool, minutes: float
+    ) -> None:
+        """Change a timer setting, and tell the unit if it is counting already."""
+        steps = max(1, round(minutes / STEP_MINUTES)) if minutes else 0
+
+        async def change() -> None:
+            after = self.timers.after | {power: steps}
+            switches = self.timers.with_setting(
+                after, power=power, is_on=self.state.power
+            )
+            if switches != self.timers.wanted:
+                await self._async_apply(self.state, switches, context)
+            self.timers.after = after
+            self.async_notify()
+
+        await self.async_run(change)
+
+    async def async_cancel_timers(self, context: Context | None) -> None:
+        """Clear the timers in the unit and keep the settings for the next run.
+
+        This is also sent when none is known, as the handset may have set one.
+        """
+
+        async def cancel() -> None:
+            await self._async_apply(self.state, Switches(), context)
+            self.async_notify()
+
+        await self.async_run(cancel)
 
     async def async_start_powerful(self, context: Context | None) -> None:
         """Boost once. The unit ends it, so it is not part of the settings."""
@@ -181,17 +225,10 @@ class AirConditioner:
                     translation_domain=DOMAIN, translation_key="powerful_needs_power"
                 )
             state = self.state.changed(econo_cool=False)
-            await self.async_apply(state, state.to_command(powerful=True), context)
+            await self._async_apply(state, self.timers.wanted, context, powerful=True)
             self.async_notify()
 
         await self.async_run(boost)
-
-    def raise_if_unloaded(self) -> None:
-        """Refuse a command for an object that a reload has replaced."""
-        if self.unloaded:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN, translation_key="reloading"
-            )
 
     async def async_run(self, job: Callable[[], Coroutine[Any, Any, None]]) -> None:
         """Run one job at a time.
@@ -204,7 +241,10 @@ class AirConditioner:
 
         async def run() -> None:
             try:
-                self.raise_if_unloaded()
+                if self.unloaded:
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN, translation_key="reloading"
+                    )
                 await job()
             except HomeAssistantError as err:
                 if caller_waits:
@@ -219,23 +259,31 @@ class AirConditioner:
             caller_waits = False
             raise
 
-    async def async_apply(
+    async def _async_apply(
         self,
         state: AcState,
-        command: MitsubishiCommand | None,
+        switches: Switches,
         context: Context | None,
-    ) -> bool:
-        """Send the frame, if there is one, and return whether it is still true.
+        *,
+        powerful: bool = False,
+    ) -> None:
+        """Send settings and timers, then assume that the unit has them.
 
-        A handset press that was heard meanwhile is newer than these settings.
+        A handset press that was heard meanwhile is newer than this frame.
         """
         presses = self._presses
-        if command is not None:
-            await self._async_send(command, context)
-        if self._presses != presses:
-            return False
-        self._assume(state)
-        return True
+        now = dt_util.utcnow()
+        switches, power = switches.settled(now)
+        if power is not None:
+            state = replace(state, power=power)
+        off_in, on_in = switches.steps_from(now)
+        command = state.to_command(
+            powerful=powerful and state.power, off_in=off_in, on_in=on_in
+        )
+        await self._async_send(command, context)
+        if self._presses == presses:
+            self._assume(state)
+            self.timers.async_set(switches, now)
 
     async def _async_send(
         self, command: MitsubishiCommand, context: Context | None
@@ -295,7 +343,6 @@ class AirConditioner:
         self._presses += 1
         self.last_frame_heard = command.data
         self.last_handset_signal = dt_util.utcnow()
-        was_on = self.state.power
         self._assume(self.state.heard(command))
-        self.timers.async_switched(was_on=was_on, on=self.state.power)
+        self.timers.async_clear()
         self.async_notify()

@@ -1,8 +1,6 @@
-"""Tests for turning off after a while and back on after another."""
+"""Tests for the timers that run inside the air conditioner."""
 
 import asyncio
-import logging
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -10,7 +8,7 @@ from typing import Any
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.climate import HVACMode
-from homeassistant.core import HomeAssistant, State
+from homeassistant.core import Context, HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
@@ -46,10 +44,11 @@ ON_AFTER = "number.mitsubishi_ac_turn_back_on_after"
 OFF_AT = "sensor.mitsubishi_ac_turns_off_at"
 ON_AT = "sensor.mitsubishi_ac_turns_back_on_at"
 CANCEL = "button.mitsubishi_ac_cancel_timers"
+NIGHT_MODE = "switch.mitsubishi_ac_night_mode"
+POWERFUL = "button.mitsubishi_ac_powerful"
 START = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
 
-HANDSET_ON = MitsubishiCommand(mode=MitsubishiMode.HEAT, temperature=26)
-HANDSET_OFF = MitsubishiCommand(mode=MitsubishiMode.HEAT, temperature=26, power=False)
+type Frame = tuple[bool, int, int]
 
 
 @pytest.fixture(autouse=True)
@@ -65,231 +64,393 @@ def key(entry: MockConfigEntry) -> str:
     return f"{DOMAIN}.{entry.entry_id}"
 
 
-async def set_hours(
+async def set_minutes(
     hass: HomeAssistant, *, off: float | None = None, on: float | None = None
 ) -> None:
     """Change the timer settings."""
-    for number, hours in ((OFF_AFTER, off), (ON_AFTER, on)):
-        if hours is not None:
+    for number, minutes in ((OFF_AFTER, off), (ON_AFTER, on)):
+        if minutes is not None:
             await hass.services.async_call(
-                "number", "set_value", {"entity_id": number, "value": hours}, True
+                "number", "set_value", {"entity_id": number, "value": minutes}, True
             )
 
 
-async def cancel_timers(hass: HomeAssistant) -> None:
-    """Press the cancel button."""
-    await hass.services.async_call("button", "press", {"entity_id": CANCEL}, True)
+async def press(hass: HomeAssistant, button: str) -> None:
+    """Press a button."""
+    await hass.services.async_call("button", "press", {"entity_id": button}, True)
 
 
-async def wait(
-    hass: HomeAssistant, clock: FrozenDateTimeFactory, **time: float
-) -> None:
+async def wait(hass: HomeAssistant, clock: FrozenDateTimeFactory, minutes: int) -> None:
     """Let time pass."""
-    clock.tick(timedelta(**time))
+    clock.tick(timedelta(minutes=minutes))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
 
 def times(hass: HomeAssistant) -> tuple[float | None, float | None]:
-    """Return when it turns off and back on, in hours after the start."""
+    """Return when it turns off and back on, in minutes after the start."""
 
-    def hours(sensor: str) -> float | None:
+    def minutes(sensor: str) -> float | None:
         value = hass.states.get(sensor).state
         if value == "unknown":
             return None
-        return (datetime.fromisoformat(value) - START) / timedelta(hours=1)
+        return (datetime.fromisoformat(value) - START) / timedelta(minutes=1)
 
-    return hours(OFF_AT), hours(ON_AT)
+    return minutes(OFF_AT), minutes(ON_AT)
 
 
-def powers(emitter: MockInfraredEmitterEntity) -> list[bool]:
-    """Return whether each frame so far turned the unit on."""
-    return [command.state.power for command in sent(emitter)]
+def as_frame(command: MitsubishiCommand) -> Frame:
+    """Return the power of a frame, and its timers in steps of ten minutes."""
+    clock, off_in, on_in, timers = command.data[10:14]
+    assert clock == 0
+    assert timers == (off_in > 0) * 3 | (on_in > 0) * 5
+    return command.state.power, off_in, on_in
+
+
+def frames(emitter: MockInfraredEmitterEntity) -> list[Frame]:
+    """Return the frames sent so far."""
+    return [as_frame(command) for command in sent(emitter)]
 
 
 def fail_to_send(
     monkeypatch: pytest.MonkeyPatch, emitter: MockInfraredEmitterEntity
-) -> list[MitsubishiCommand]:
-    """Make every send fail and return the attempts."""
-    attempts: list[MitsubishiCommand] = []
+) -> None:
+    """Make every send fail."""
 
-    async def fail(command: MitsubishiCommand) -> None:
-        attempts.append(command)
+    async def fail(_: MitsubishiCommand) -> None:
         raise HomeAssistantError("RM4 mini offline")
 
     monkeypatch.setattr(emitter, "async_send_command", fail)
-    return attempts
 
 
-def warnings(caplog: pytest.LogCaptureFixture) -> str:
-    """Return what the log shows by default."""
-    return "\n".join(
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno >= logging.WARNING
-    )
-
-
-def fail_slowly(
-    monkeypatch: pytest.MonkeyPatch, emitter: MockInfraredEmitterEntity
-) -> SlowEmitter:
-    """Make every send fail once the gate opens."""
-    slow = SlowEmitter()
-
-    async def fail(command: MitsubishiCommand) -> None:
-        await slow.send(command)
-        raise HomeAssistantError("RM4 mini offline")
-
-    monkeypatch.setattr(emitter, "async_send_command", fail)
-    return slow
-
-
-# What each event does
-
-
-async def test_should_do_nothing_by_default(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """Both timers start as never."""
-    assert hass.states.get(OFF_AFTER).state == "0.0"
-    assert hass.states.get(ON_AFTER).state == "0.0"
+async def start(hass: HomeAssistant) -> None:
+    """Turn on for an hour, to come back two hours later."""
+    await set_minutes(hass, off=60, on=120)
     await call_climate(hass, "turn_on")
-    assert times(hass) == (None, None)
-    await wait(hass, clock, hours=13)
-    assert powers(setup) == [True]
+    assert times(hass) == (60, 180)
 
 
-async def test_should_turn_off_after_the_set_time(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """Without a back-on time it stays off."""
-    await set_hours(hass, off=1.5)
-    assert times(hass) == (None, None)
-    await call_climate(hass, "turn_on")
-    assert times(hass) == (1.5, None)
-    await wait(hass, clock, minutes=89)
-    assert powers(setup) == [True]
-    await wait(hass, clock, minutes=1)
-    assert powers(setup) == [True, False]
-    assert hass.states.get(CLIMATE).state == "off"
-    assert times(hass) == (None, None)
-    await wait(hass, clock, hours=13)
-    assert len(sent(setup)) == 2
-
-
-async def test_should_cycle_when_both_are_set(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """It comes back with the last settings and is timed again."""
-    await set_hours(hass, off=1, on=2)
-    await call_climate(hass, "set_temperature", temperature=25, hvac_mode="heat")
-    await wait(hass, clock, hours=1)
-    assert times(hass) == (None, 3)
-    await wait(hass, clock, hours=2)
-    assert times(hass) == (4, None)
-    await wait(hass, clock, hours=1)
-    assert powers(setup) == [True, False, True, False]
-    back_on = sent(setup)[2].state
-    assert (back_on.mode, back_on.temperature) == (MitsubishiMode.HEAT, 25)
-
-
-@pytest.mark.parametrize(
-    ("action", "data"),
-    [
-        ("turn_on", {}),
-        ("set_hvac_mode", {"hvac_mode": "heat"}),
-        ("set_temperature", {"temperature": 20}),
-        ("set_temperature", {"temperature": 20, "hvac_mode": "dry"}),
-        ("set_fan_mode", {"fan_mode": "2"}),
-        ("set_swing_mode", {"swing_mode": "3"}),
-    ],
-)
-async def test_should_keep_off_timer_when_changed_while_on(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-    action: str,
-    data: dict[str, Any],
-) -> None:
-    """Only turning it on starts the timer."""
-    await set_hours(hass, off=2)
-    await call_climate(hass, "turn_on")
-    await wait(hass, clock, hours=1)
-    await call_climate(hass, action, **data)
-    assert times(hass) == (2, None)
-
-
-async def test_should_not_start_timer_when_already_on(
-    hass: HomeAssistant, setup: MockInfraredEmitterEntity
-) -> None:
-    """A cancelled timer does not come back with the next command."""
-    await set_hours(hass, off=2)
-    await call_climate(hass, "turn_on")
-    await cancel_timers(hass)
-    await call_climate(hass, "turn_on")
-    assert times(hass) == (None, None)
-
-
-async def turned_off_by_timer(
+async def start_and_wait_for_off(
     hass: HomeAssistant, clock: FrozenDateTimeFactory
 ) -> None:
-    """Get to one hour after the start, with back-on due two hours later."""
-    await set_hours(hass, off=1, on=2)
+    """Get to the moment when the unit has just turned itself off."""
+    await start(hass)
+    await wait(hass, clock, 60)
+    assert hass.states.get(CLIMATE).state == "off"
+    assert times(hass) == (None, 180)
+
+
+# What the unit does alone
+
+
+async def test_should_set_no_timer_by_default(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """Both timers start as never."""
+    assert hass.states.get(OFF_AFTER).state == "0"
+    assert hass.states.get(ON_AFTER).state == "0"
     await call_climate(hass, "turn_on")
-    await wait(hass, clock, hours=1)
-    assert times(hass) == (None, 3)
+    await wait(hass, clock, 24 * 60)
+    assert hass.states.get(CLIMATE).state == "cool"
+    assert frames(setup) == [(True, 0, 0)]
+
+
+async def test_should_follow_the_unit_without_sending(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """One frame carries the whole run. Nothing starts again after it."""
+    await start(hass)
+    await wait(hass, clock, 59)
+    assert hass.states.get(CLIMATE).state == "cool"
+    await wait(hass, clock, 1)
+    assert hass.states.get(CLIMATE).state == "off"
+    assert times(hass) == (None, 180)
+    await wait(hass, clock, 119)
+    assert hass.states.get(CLIMATE).state == "off"
+    await wait(hass, clock, 1)
+    assert hass.states.get(CLIMATE).state == "cool"
+    assert times(hass) == (None, None)
+    await wait(hass, clock, 24 * 60)
+    assert hass.states.get(CLIMATE).state == "cool"
+    await call_climate(hass, "turn_on")
+    assert frames(setup) == [(True, 6, 18), (True, 0, 0)]
+
+
+async def test_should_stay_off_without_back_on_time(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """The off timer works on its own."""
+    await set_minutes(hass, off=30)
+    await call_climate(hass, "turn_on")
+    await wait(hass, clock, 30)
+    assert hass.states.get(CLIMATE).state == "off"
+    assert times(hass) == (None, None)
+    assert frames(setup) == [(True, 3, 0)]
+
+
+async def test_should_ignore_back_on_time_without_off_time(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
+) -> None:
+    """There is nothing to come back from."""
+    await set_minutes(hass, on=30)
+    await call_climate(hass, "turn_on")
+    await set_minutes(hass, on=60)
+    assert times(hass) == (None, None)
+    assert frames(setup) == [(True, 0, 0)]
+
+
+async def test_should_stay_within_a_day(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
+) -> None:
+    """The frame holds a time of day, so 24 hours would mean now."""
+    await set_minutes(hass, off=720, on=720)
+    await call_climate(hass, "turn_on")
+    assert frames(setup) == [(True, 72, 143)]
+    assert times(hass) == (720, 1430)
+
+
+async def test_should_round_settings_to_what_the_unit_can_do(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
+) -> None:
+    """An action can set any number, and only 0 means never."""
+    await set_minutes(hass, off=44, on=1)
+    assert hass.states.get(OFF_AFTER).state == "40"
+    assert hass.states.get(ON_AFTER).state == "10"
+
+
+async def test_should_offer_minutes_in_steps_of_the_unit(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
+) -> None:
+    """The slider and the limits come from these."""
+    for number in (OFF_AFTER, ON_AFTER):
+        shown = hass.states.get(number).attributes
+        assert [
+            shown[key] for key in ("unit_of_measurement", "min", "max", "step")
+        ] == [
+            "min",
+            0,
+            720,
+            10,
+        ]
+
+
+# Commands while a timer runs
 
 
 @pytest.mark.parametrize(
-    ("action", "data"),
+    ("domain", "action", "entity", "data"),
     [
-        ("set_temperature", {"temperature": 20}),
-        ("set_fan_mode", {"fan_mode": "2"}),
-        ("set_swing_mode", {"swing_mode": "3"}),
+        ("climate", "turn_on", CLIMATE, {}),
+        ("climate", "set_hvac_mode", CLIMATE, {"hvac_mode": "heat"}),
+        ("climate", "set_temperature", CLIMATE, {"temperature": 20}),
+        ("climate", "set_fan_mode", CLIMATE, {"fan_mode": "2"}),
+        ("climate", "set_swing_mode", CLIMATE, {"swing_mode": "3"}),
+        ("switch", "turn_on", NIGHT_MODE, {}),
+        ("button", "press", POWERFUL, {}),
     ],
 )
-async def test_should_keep_back_on_timer_when_changed_while_off(
+async def test_should_send_what_is_left_with_every_command(
+    hass: HomeAssistant,
+    setup: MockInfraredEmitterEntity,
+    clock: FrozenDateTimeFactory,
+    domain: str,
+    action: str,
+    entity: str,
+    data: dict[str, Any],
+) -> None:
+    """A frame without timers would cancel them."""
+    await start(hass)
+    await wait(hass, clock, 20)
+    await hass.services.async_call(domain, action, {"entity_id": entity, **data}, True)
+    assert frames(setup)[1:] == [(True, 4, 16)]
+    assert times(hass) == (60, 180)
+
+
+async def test_should_not_add_up_rounding_errors(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """Every frame rounds the exact times again."""
+    await start(hass)
+    for off_in, on_in, expected in (
+        (6, 18, (64, 184)),
+        (5, 17, (58, 178)),
+        (5, 17, (62, 182)),
+        (4, 16, (56, 176)),
+    ):
+        await wait(hass, clock, 4)
+        await call_climate(hass, "turn_on")
+        assert frames(setup)[-1] == (True, off_in, on_in)
+        assert times(hass) == expected
+
+
+async def test_should_not_repeat_a_switch_that_came_early(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """Rounding can make the unit switch before the exact time."""
+    await start(hass)
+    await wait(hass, clock, 8)
+    await call_climate(hass, "turn_on")
+    assert times(hass) == (58, 178)
+    await wait(hass, clock, 51)
+    await call_climate(hass, "set_fan_mode", fan_mode="1")
+    assert hass.states.get(CLIMATE).state == "off"
+    assert times(hass) == (None, 179)
+    await wait(hass, clock, 120)
+    assert hass.states.get(CLIMATE).state == "cool"
+    await call_climate(hass, "set_fan_mode", fan_mode="2")
+    assert frames(setup)[2:] == [(True, 0, 12), (True, 0, 0)]
+
+
+async def test_should_not_postpone_off_without_end(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """The shortest timer would start again with every command."""
+    await start(hass)
+    await wait(hass, clock, 58)
+    await call_climate(hass, "set_fan_mode", fan_mode="1")
+    assert times(hass) == (68, 178)
+    await wait(hass, clock, 4)
+    await call_climate(hass, "set_fan_mode", fan_mode="2")
+    assert frames(setup)[1:] == [(True, 1, 12), (True, 0, 12)]
+    assert hass.states.get(CLIMATE).state == "off"
+    assert hass.states.get(CLIMATE).attributes["fan_mode"] == "2"
+    assert times(hass) == (None, 182)
+
+
+async def test_should_not_postpone_back_on_without_end(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """The same goes for a unit that waits to come back."""
+    await start_and_wait_for_off(hass, clock)
+    await wait(hass, clock, 118)
+    await call_climate(hass, "set_fan_mode", fan_mode="1")
+    assert times(hass) == (None, 188)
+    await wait(hass, clock, 4)
+    await call_climate(hass, "set_fan_mode", fan_mode="2")
+    assert frames(setup)[1:] == [(True, 0, 1), (True, 0, 0)]
+    assert hass.states.get(CLIMATE).state == "cool"
+    assert times(hass) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("action", "data", "state"),
+    [
+        ("set_hvac_mode", {"hvac_mode": "heat"}, 0x08),
+        ("set_temperature", {"hvac_mode": "cool", "temperature": 20}, 0x18),
+    ],
+)
+async def test_should_not_postpone_off_with_commands_that_carry_a_mode(
     hass: HomeAssistant,
     setup: MockInfraredEmitterEntity,
     clock: FrozenDateTimeFactory,
     action: str,
     data: dict[str, Any],
+    state: int,
 ) -> None:
-    """The change is kept for the next start."""
-    await turned_off_by_timer(hass, clock)
+    """Automations often send the mode with every change."""
+    await start(hass)
+    await wait(hass, clock, 58)
+    await call_climate(hass, "set_fan_mode", fan_mode="1")
+    await wait(hass, clock, 4)
     await call_climate(hass, action, **data)
-    assert times(hass) == (None, 3)
-    assert len(sent(setup)) == 2
+    assert frames(setup)[-1] == (True, 0, 12)
+    assert sent(setup)[-1].data[6] == state
+    assert hass.states.get(CLIMATE).state == "off"
 
 
-async def test_should_drop_back_on_timer_when_turned_on(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
+async def test_should_start_over_when_turned_on_after_the_wanted_off(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
 ) -> None:
-    """Choosing a mode counts as turning it on."""
-    await turned_off_by_timer(hass, clock)
-    await call_climate(hass, "set_hvac_mode", hvac_mode="cool")
-    assert times(hass) == (2, None)
-
-
-async def test_should_drop_back_on_timer_when_turned_on_without_off_time(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """Nothing is left to wait for."""
-    await turned_off_by_timer(hass, clock)
-    await set_hours(hass, off=0)
-    assert times(hass) == (None, 3)
+    """Somebody who asks for On does not get Off."""
+    await start(hass)
+    await wait(hass, clock, 58)
+    await call_climate(hass, "set_fan_mode", fan_mode="1")
+    await wait(hass, clock, 4)
     await call_climate(hass, "turn_on")
-    assert times(hass) == (None, None)
+    assert frames(setup)[-1] == (True, 6, 18)
+    assert times(hass) == (122, 242)
+
+
+async def test_should_turn_off_instead_of_boost_after_the_wanted_off(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """Powerful needs a unit that is on."""
+    await start(hass)
+    await wait(hass, clock, 58)
+    await call_climate(hass, "set_fan_mode", fan_mode="1")
+    await wait(hass, clock, 4)
+    await press(hass, POWERFUL)
+    assert frames(setup)[-1] == (True, 0, 12)
+    assert sent(setup)[-1].data[15] == 0
+    assert hass.states.get(CLIMATE).state == "off"
+
+
+async def test_should_keep_a_step_between_off_and_on(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """The shortest timer is one step, also when less is left."""
+    await set_minutes(hass, off=20, on=10)
+    await call_climate(hass, "turn_on")
+    await wait(hass, clock, 18)
+    await call_climate(hass, "turn_on")
+    assert frames(setup) == [(True, 2, 3), (True, 1, 2)]
+    assert times(hass) == (28, 38)
+    await wait(hass, clock, 10)
+    assert times(hass) == (None, 38)
+    await wait(hass, clock, 10)
+    assert hass.states.get(CLIMATE).state == "cool"
+
+
+@pytest.mark.parametrize(
+    ("domain", "action", "entity", "data", "byte", "value"),
+    [
+        ("climate", "set_temperature", CLIMATE, {"temperature": 20}, 7, 0x04),
+        ("climate", "set_fan_mode", CLIMATE, {"fan_mode": "2"}, 9, 0x42),
+        ("climate", "set_swing_mode", CLIMATE, {"swing_mode": "swing"}, 9, 0x78),
+        ("switch", "turn_on", NIGHT_MODE, {}, 14, 0x40),
+    ],
+)
+async def test_should_send_change_while_waiting(
+    hass: HomeAssistant,
+    setup: MockInfraredEmitterEntity,
+    clock: FrozenDateTimeFactory,
+    domain: str,
+    action: str,
+    entity: str,
+    data: dict[str, Any],
+    byte: int,
+    value: int,
+) -> None:
+    """The unit starts alone, so it has to know the new setting before."""
+    await start_and_wait_for_off(hass, clock)
+    await hass.services.async_call(domain, action, {"entity_id": entity, **data}, True)
+    assert frames(setup)[1:] == [(True, 0, 12)]
+    assert sent(setup)[-1].data[byte] == value
+    assert hass.states.get(CLIMATE).state == "off"
+    assert times(hass) == (None, 180)
+    await wait(hass, clock, 120)
+    assert hass.states.get(CLIMATE).state == "cool"
+    assert len(frames(setup)) == 2
+
+
+async def test_should_keep_change_for_the_next_start_when_off(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
+) -> None:
+    """Without a timer nothing happens before somebody turns it on."""
+    await set_minutes(hass, off=60, on=120)
+    await call_climate(hass, "set_temperature", temperature=20)
+    assert frames(setup) == []
+
+
+async def test_should_start_over_when_turned_on_while_waiting(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """It is a new run."""
+    await start_and_wait_for_off(hass, clock)
+    await wait(hass, clock, 30)
+    await call_climate(hass, "set_hvac_mode", hvac_mode="cool")
+    assert frames(setup)[1:] == [(True, 6, 18)]
+    assert times(hass) == (150, 270)
 
 
 @pytest.mark.parametrize(
@@ -309,108 +470,114 @@ async def test_should_stay_off_when_turned_off(
     data: dict[str, Any],
     already_off: bool,
 ) -> None:
-    """Off cancels both timers, even when it is already off."""
+    """Off clears the timers in the unit, even when it is already off."""
+    await start(hass)
     if already_off:
-        await turned_off_by_timer(hass, clock)
-    else:
-        await set_hours(hass, off=1, on=2)
-        await call_climate(hass, "turn_on")
+        await wait(hass, clock, 60)
     await call_climate(hass, action, **data)
+    assert frames(setup)[1:] == [(False, 0, 0)]
     assert times(hass) == (None, None)
-    frames = len(sent(setup))
-    await wait(hass, clock, hours=13)
-    assert len(sent(setup)) == frames
+    await wait(hass, clock, 24 * 60)
+    assert hass.states.get(CLIMATE).state == "off"
+
+
+# The settings and the cancel button
+
+
+async def test_should_send_new_off_time_when_on(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """It counts from now, and the back-on time moves with it."""
+    await call_climate(hass, "turn_on")
+    await set_minutes(hass, on=60)
+    await wait(hass, clock, 30)
+    await set_minutes(hass, off=20)
+    assert times(hass) == (50, 110)
+    await set_minutes(hass, off=0)
+    assert times(hass) == (None, None)
+    await set_minutes(hass, off=0)
+    assert frames(setup) == [(True, 0, 0), (True, 2, 8), (True, 0, 0)]
+
+
+async def test_should_send_new_back_on_time_when_it_matters(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """Before the off it counts from there, and afterwards from now."""
+    await start(hass)
+    await wait(hass, clock, 30)
+    await set_minutes(hass, on=30)
+    assert times(hass) == (60, 90)
+    await set_minutes(hass, on=0)
+    assert times(hass) == (60, None)
+    await set_minutes(hass, on=60)
+    await wait(hass, clock, 40)
+    assert times(hass) == (None, 120)
+    await set_minutes(hass, on=20)
+    assert times(hass) == (None, 90)
+    await set_minutes(hass, on=0)
+    assert times(hass) == (None, None)
+    assert frames(setup)[1:] == [
+        (True, 3, 6),
+        (True, 3, 0),
+        (True, 3, 9),
+        (True, 0, 2),
+        (False, 0, 0),
+    ]
+
+
+async def test_should_use_new_off_time_in_the_next_run_when_waiting(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """The back-on timer stays as it is."""
+    await start_and_wait_for_off(hass, clock)
+    await set_minutes(hass, off=30)
+    assert times(hass) == (None, 180)
+    assert len(frames(setup)) == 1
+    await call_climate(hass, "turn_on")
+    assert times(hass) == (90, 210)
 
 
 @pytest.mark.parametrize("already_off", [False, True])
-async def test_should_keep_settings_when_timers_are_cancelled(
+async def test_should_clear_timers_and_keep_settings_when_cancelled(
     hass: HomeAssistant,
     setup: MockInfraredEmitterEntity,
     clock: FrozenDateTimeFactory,
     already_off: bool,
 ) -> None:
-    """The button only stops what is running."""
+    """The unit has to be told, but it stays on or off."""
+    await start(hass)
     if already_off:
-        await turned_off_by_timer(hass, clock)
-    else:
-        await set_hours(hass, off=1, on=2)
-        await call_climate(hass, "turn_on")
+        await wait(hass, clock, 60)
     before = hass.states.get(CLIMATE).state
-    frames = len(sent(setup))
-    await cancel_timers(hass)
+    await press(hass, CANCEL)
+    assert frames(setup)[1:] == [(not already_off, 0, 0)]
     assert times(hass) == (None, None)
-    await wait(hass, clock, hours=13)
-    assert len(sent(setup)) == frames
+    await call_climate(hass, "set_fan_mode", fan_mode="1")
+    await wait(hass, clock, 24 * 60)
     assert hass.states.get(CLIMATE).state == before
-    assert hass.states.get(OFF_AFTER).state == "1.0"
-    assert hass.states.get(ON_AFTER).state == "2.0"
+    assert hass.states.get(OFF_AFTER).state == "60"
+    assert hass.states.get(ON_AFTER).state == "120"
 
 
-async def test_should_restart_off_timer_when_its_setting_changes(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
+async def test_should_send_cancel_when_no_timer_is_known(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
 ) -> None:
-    """Also when none was running, as long as the unit is on."""
+    """The handset may have set one."""
+    await press(hass, CANCEL)
     await call_climate(hass, "turn_on")
-    await wait(hass, clock, hours=1)
-    await set_hours(hass, off=3)
-    assert times(hass) == (4, None)
-    await wait(hass, clock, hours=1)
-    await set_hours(hass, off=0.5)
-    assert times(hass) == (2.5, None)
-    await set_hours(hass, off=0)
-    assert times(hass) == (None, None)
-    await wait(hass, clock, hours=13)
-    assert powers(setup) == [True]
+    await press(hass, CANCEL)
+    assert frames(setup) == [(False, 0, 0), (True, 0, 0), (True, 0, 0)]
 
 
-async def test_should_use_new_off_time_in_the_next_run(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
+async def test_should_offer_cancel_only_with_emitter(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity
 ) -> None:
-    """While it is off, only the back-on timer runs, and it stays."""
-    await turned_off_by_timer(hass, clock)
-    await set_hours(hass, off=4)
-    assert times(hass) == (None, 3)
-    await wait(hass, clock, hours=2)
-    assert times(hass) == (7, None)
-
-
-async def test_should_restart_back_on_timer_when_its_setting_changes(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """Zero cancels it."""
-    await turned_off_by_timer(hass, clock)
-    await wait(hass, clock, hours=1)
-    await set_hours(hass, on=5)
-    assert times(hass) == (None, 7)
-    await set_hours(hass, on=0)
-    assert times(hass) == (None, None)
-
-
-async def test_should_wait_for_automatic_off_before_back_on(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """The back-on time does nothing on its own."""
-    await set_hours(hass, on=1)
-    assert times(hass) == (None, None)
-    await call_climate(hass, "turn_on")
-    await set_hours(hass, on=2)
-    assert times(hass) == (None, None)
-    await call_climate(hass, "turn_off")
-    assert times(hass) == (None, None)
-    await set_hours(hass, off=1)
-    await call_climate(hass, "turn_on")
-    await wait(hass, clock, hours=1)
-    await set_hours(hass, on=0)
-    await set_hours(hass, on=3)
-    assert times(hass) == (None, None)
+    """Without it the unit cannot be told. The settings can still change."""
+    hass.states.async_set(EMITTER_ENTITY_ID, "unavailable")
+    await hass.async_block_till_done()
+    assert hass.states.get(CANCEL).state == "unavailable"
+    await set_minutes(hass, off=30)
+    assert hass.states.get(OFF_AFTER).state == "30"
 
 
 async def test_should_stay_off_when_readme_automation_ran(
@@ -427,506 +594,192 @@ async def test_should_stay_off_when_readme_automation_ran(
     assert window in example
     hass.states.async_set(window, "off")
     assert await async_setup_component(hass, "automation", parse_yaml(example))
-    await turned_off_by_timer(hass, clock)
+    await start_and_wait_for_off(hass, clock)
     hass.states.async_set(window, "on")
-    await wait(hass, clock, minutes=2)
+    await wait(hass, clock, 2)
     assert times(hass) == (None, None)
-    await wait(hass, clock, hours=2)
-    assert not any(powers(setup)[1:])
+    assert frames(setup)[1:] == [(False, 0, 0)]
+
+
+async def test_should_send_on_behalf_of_the_user(
+    hass: HomeAssistant, setup: MockInfraredEmitterEntity, clock: FrozenDateTimeFactory
+) -> None:
+    """The logbook shows who changed a timer."""
+    await call_climate(hass, "turn_on")
+    for domain, action, entity, data in (
+        ("number", "set_value", OFF_AFTER, {"value": 30}),
+        ("button", "press", CANCEL, {}),
+    ):
+        await wait(hass, clock, 1)
+        context = Context()
+        await hass.services.async_call(
+            domain, action, {"entity_id": entity, **data}, True, context
+        )
+        assert hass.states.get(EMITTER_ENTITY_ID).context.id == context.id
 
 
 # The handset
 
 
-async def test_should_follow_handset_power(
+async def test_should_clear_timers_when_handset_is_used(
     hass: HomeAssistant,
     setup_with_receiver: MockInfraredEmitterEntity,
     mock_infrared_receiver_entity: MockInfraredReceiverEntity,
     clock: FrozenDateTimeFactory,
 ) -> None:
-    """A receiver makes the handset count like Home Assistant."""
-    await set_hours(hass, off=1, on=2)
-    hear(mock_infrared_receiver_entity, HANDSET_ON)
-    await hass.async_block_till_done()
-    assert times(hass) == (1, None)
-    await wait(hass, clock, minutes=30)
-    hear(mock_infrared_receiver_entity, HANDSET_ON)
-    await hass.async_block_till_done()
-    assert times(hass) == (1, None)
-    await wait(hass, clock, minutes=30)
-    assert times(hass) == (None, 3)
-    # Right after the timer, the same frame would count as its echo.
-    await wait(hass, clock, minutes=1)
-    hear(mock_infrared_receiver_entity, HANDSET_OFF)
-    await hass.async_block_till_done()
-    assert times(hass) == (None, None)
-
-
-# Failed commands
-
-
-async def test_should_keep_timers_when_a_command_fails(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Otherwise the unit could stay on without a timer."""
-    await set_hours(hass, off=1)
-    with monkeypatch.context() as patch:
-        fail_to_send(patch, setup)
-        with pytest.raises(HomeAssistantError):
-            await call_climate(hass, "turn_on")
-    assert times(hass) == (None, None)
-    await call_climate(hass, "turn_on")
-    fail_to_send(monkeypatch, setup)
-    with pytest.raises(HomeAssistantError):
-        await call_climate(hass, "turn_off")
-    assert times(hass) == (1, None)
-
-
-async def test_should_cancel_back_on_even_when_off_fails(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Somebody wants it off."""
-    await turned_off_by_timer(hass, clock)
-    fail_to_send(monkeypatch, setup)
-    with pytest.raises(HomeAssistantError):
-        await call_climate(hass, "turn_off")
-    assert times(hass) == (None, None)
-
-
-# A timer and something else at the same moment
-
-
-@pytest.fixture
-async def off_is_waiting(
-    hass: HomeAssistant, slow: SlowEmitter, clock: FrozenDateTimeFactory
-) -> Callable[[Awaitable[None]], Awaitable[None]]:
-    """Return a way to let the off timer end while a command is being sent."""
-    slow.gate.set()
-    await set_hours(hass, off=1, on=2)
-    await call_climate(hass, "turn_on")
-    slow.gate.clear()
-
-    async def run(command: Awaitable[None]) -> None:
-        task = asyncio.ensure_future(command)
-        await until(lambda: slow.running)
-        clock.tick(timedelta(hours=1))
-        async_fire_time_changed(hass)
-        for _ in range(20):
-            await asyncio.sleep(0)
-        slow.gate.set()
-        await task
-        await hass.async_block_till_done()
-
-    return run
-
-
-async def test_should_send_off_once_when_somebody_was_first(
-    hass: HomeAssistant,
-    slow: SlowEmitter,
-    off_is_waiting: Callable[[Awaitable[None]], Awaitable[None]],
-) -> None:
-    """The timer finds that it is no longer due, so it stays off."""
-    await off_is_waiting(call_climate(hass, "turn_off"))
-    assert [c.state.power for c in slow.started] == [True, False]
-    assert times(hass) == (None, None)
-
-
-async def test_should_turn_off_after_a_change_that_was_first(
-    hass: HomeAssistant,
-    slow: SlowEmitter,
-    off_is_waiting: Callable[[Awaitable[None]], Awaitable[None]],
-) -> None:
-    """A new temperature does not stop the timer."""
-    await off_is_waiting(call_climate(hass, "set_temperature", temperature=20))
-    assert [c.state.power for c in slow.started] == [True, True, False]
-    assert times(hass) == (None, 3)
-
-
-@pytest.fixture
-async def off_is_sending(
-    hass: HomeAssistant, slow: SlowEmitter, clock: FrozenDateTimeFactory
-) -> SlowEmitter:
-    """Stop while the off timer is sending."""
-    slow.gate.set()
-    await set_hours(hass, off=1, on=2)
-    await call_climate(hass, "turn_on")
-    slow.gate.clear()
-    clock.tick(timedelta(hours=1))
-    async_fire_time_changed(hass)
-    await until(lambda: slow.running)
-    return slow
-
-
-async def finish(
-    hass: HomeAssistant, slow: SlowEmitter, *actions: Awaitable[Any]
-) -> None:
-    """Queue actions behind the send, then let everything finish."""
-    tasks = [asyncio.ensure_future(action) for action in actions]
-    for _ in range(20):
-        await asyncio.sleep(0)
-    slow.gate.set()
-    await asyncio.gather(*tasks)
-    await hass.async_block_till_done()
-
-
-async def test_should_run_command_that_waited_behind_the_timer(
-    hass: HomeAssistant, off_is_sending: SlowEmitter
-) -> None:
-    """On and Off follow the usual rules afterwards."""
-    await finish(hass, off_is_sending, call_climate(hass, "turn_on"))
-    assert [c.state.power for c in off_is_sending.started] == [True, False, True]
-    assert times(hass) == (2, None)
-
-
-async def test_should_stay_off_when_off_waited_behind_the_timer(
-    hass: HomeAssistant, off_is_sending: SlowEmitter
-) -> None:
-    """Back-on is cancelled again."""
-    await finish(hass, off_is_sending, call_climate(hass, "turn_off"))
-    assert times(hass) == (None, None)
-
-
-async def test_should_keep_change_that_waited_behind_the_timer(
-    hass: HomeAssistant, off_is_sending: SlowEmitter
-) -> None:
-    """It is sent with the next start."""
-    await finish(
-        hass, off_is_sending, call_climate(hass, "set_temperature", temperature=25)
+    """Its frame replaces the timers in the unit."""
+    await start(hass)
+    hear(
+        mock_infrared_receiver_entity,
+        MitsubishiCommand(mode=MitsubishiMode.HEAT, temperature=26),
     )
-    state = hass.states.get(CLIMATE)
-    assert (state.state, state.attributes["temperature"]) == ("off", 25)
-    assert times(hass) == (None, 3)
-    assert len(off_is_sending.started) == 2
-
-
-async def test_should_time_again_when_handset_kept_it_on(
-    hass: HomeAssistant,
-    off_is_sending: SlowEmitter,
-    mock_infrared_receiver_entity: MockInfraredReceiverEntity,
-) -> None:
-    """The press is newer than the timer."""
-    hear(mock_infrared_receiver_entity, HANDSET_ON)
-    await finish(hass, off_is_sending)
+    await hass.async_block_till_done()
+    assert times(hass) == (None, None)
+    await wait(hass, clock, 60)
     assert hass.states.get(CLIMATE).state == "heat"
-    assert times(hass) == (2, None)
+    await call_climate(hass, "set_fan_mode", fan_mode="1")
+    assert frames(setup_with_receiver)[1:] == [(True, 0, 0)]
 
 
-async def test_should_not_come_back_when_handset_turned_it_off_meanwhile(
-    hass: HomeAssistant,
-    off_is_sending: SlowEmitter,
-    mock_infrared_receiver_entity: MockInfraredReceiverEntity,
-) -> None:
-    """Somebody wants it off."""
-    hear(mock_infrared_receiver_entity, HANDSET_OFF)
-    await finish(hass, off_is_sending)
-    assert times(hass) == (None, None)
-
-
-async def test_should_not_come_back_when_cancelled_meanwhile(
-    hass: HomeAssistant, off_is_sending: SlowEmitter
-) -> None:
-    """The frame cannot be taken back, but nothing follows it."""
-    await cancel_timers(hass)
-    await finish(hass, off_is_sending)
-    assert hass.states.get(CLIMATE).state == "off"
-    assert times(hass) == (None, None)
-
-
-async def test_should_not_time_when_cancelled_during_somebodys_on(
-    hass: HomeAssistant, slow: SlowEmitter
-) -> None:
-    """Cancelling counts for a start that is still being sent."""
-    await set_hours(hass, off=1)
-    turn_on = hass.async_create_task(call_climate(hass, "turn_on"))
-    await until(lambda: slow.running)
-    await cancel_timers(hass)
-    await finish(hass, slow, turn_on)
-    assert hass.states.get(CLIMATE).state != "off"
-    assert times(hass) == (None, None)
-
-
-async def test_should_not_time_when_cancelled_before_somebodys_on_had_its_turn(
-    hass: HomeAssistant, slow: SlowEmitter
-) -> None:
-    """It also counts for a start that waits for another command."""
-    slow.gate.set()
-    await call_climate(hass, "turn_off")
-    await set_hours(hass, off=1)
-    slow.gate.clear()
-    turn_off = hass.async_create_task(call_climate(hass, "turn_off"))
-    await until(lambda: slow.running)
-    turn_on = hass.async_create_task(
-        hass.services.async_call("climate", "turn_on", {"entity_id": CLIMATE}, True)
-    )
-    for _ in range(20):
-        await asyncio.sleep(0)
-    await cancel_timers(hass)
-    await finish(hass, slow, turn_off, turn_on)
-    assert [c.state.power for c in slow.started] == [False, False, True]
-    assert times(hass) == (None, None)
-
-
-async def test_should_not_time_when_cancelled_after_changing_the_setting(
-    hass: HomeAssistant, slow: SlowEmitter
-) -> None:
-    """The new setting waited for a command, and is kept for the next run."""
-    slow.gate.set()
-    await call_climate(hass, "turn_on")
-    slow.gate.clear()
-    fan = hass.async_create_task(call_climate(hass, "set_fan_mode", fan_mode="1"))
-    await until(lambda: slow.running)
-    setting = hass.async_create_task(set_hours(hass, off=1))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    await cancel_timers(hass)
-    await finish(hass, slow, fan, setting)
-    assert hass.states.get(OFF_AFTER).state == "1.0"
-    assert times(hass) == (None, None)
-
-
-@pytest.mark.parametrize(
-    ("change", "expected"),
-    [
-        ({"off": 5}, (None, 3)),
-        ({"off": 0}, (None, 3)),
-        ({"on": 4}, (None, 5)),
-        ({"on": 0}, (None, None)),
-    ],
-)
-async def test_should_apply_setting_after_the_send(
-    hass: HomeAssistant,
-    off_is_sending: SlowEmitter,
-    change: dict[str, float],
-    expected: tuple[float | None, float | None],
-) -> None:
-    """The unit is off by then."""
-    await finish(hass, off_is_sending, set_hours(hass, **change))
-    assert times(hass) == expected
-
-
-async def test_should_stay_off_when_handset_turned_it_off_during_back_on(
-    hass: HomeAssistant,
-    slow: SlowEmitter,
-    mock_infrared_receiver_entity: MockInfraredReceiverEntity,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """The press is newer than the timer."""
-    slow.gate.set()
-    await turned_off_by_timer(hass, clock)
-    slow.gate.clear()
-    clock.tick(timedelta(hours=2))
-    async_fire_time_changed(hass)
-    await until(lambda: slow.running)
-    hear(mock_infrared_receiver_entity, HANDSET_OFF)
-    await finish(hass, slow)
-    assert hass.states.get(CLIMATE).state == "off"
-    assert times(hass) == (None, None)
-
-
-# Failures
-
-
-async def test_should_retry_off_until_it_is_sent(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """There is no limit, and only the first failure is logged."""
-    await set_hours(hass, off=1, on=2)
-    await call_climate(hass, "turn_on")
-    with monkeypatch.context() as patch:
-        attempts = fail_to_send(patch, setup)
-        await wait(hass, clock, hours=1)
-        for _ in range(30):
-            await wait(hass, clock, minutes=1)
-        assert len(attempts) == 31
-        assert times(hass) == (1, None)
-        assert hass.states.get(CLIMATE).state != "off"
-    assert warnings(caplog).count("RM4 mini offline") == 1
-    assert "Traceback" not in caplog.text
-    await wait(hass, clock, minutes=1)
-    assert powers(setup) == [True, False]
-    # Back-on counts from the late Off.
-    assert times(hass) == (None, pytest.approx(3 + 31 / 60))
-    await wait(hass, clock, minutes=5)
-    assert len(sent(setup)) == 2
-
-
-async def test_should_retry_when_emitter_returns(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """There is no need to wait for the next minute."""
-    await set_hours(hass, off=1)
-    await call_climate(hass, "turn_on")
-    setup._attr_available = False
-    setup.async_write_ha_state()
-    with monkeypatch.context() as patch:
-        attempts = fail_to_send(patch, setup)
-        await wait(hass, clock, hours=1)
-        assert len(attempts) == 1
-    setup._attr_available = True
-    setup.async_write_ha_state()
-    await wait(hass, clock, seconds=1)
-    assert powers(setup) == [True, False]
-
-
-async def test_should_not_send_early_when_emitter_returns(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """The timer is not due yet."""
-    await set_hours(hass, off=1)
-    await call_climate(hass, "turn_on")
-    for available in (False, True):
-        setup._attr_available = available
-        setup.async_write_ha_state()
-        await wait(hass, clock, seconds=1)
-    assert powers(setup) == [True]
-    assert times(hass) == (1, None)
-
-
-async def test_should_skip_back_on_when_too_late(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Nobody expects it to start much later."""
-    await turned_off_by_timer(hass, clock)
-    with monkeypatch.context() as patch:
-        attempts = fail_to_send(patch, setup)
-        await wait(hass, clock, hours=2)
-        for _ in range(9):
-            await wait(hass, clock, minutes=1)
-        assert len(attempts) == 10
-        assert times(hass) == (None, 3)
-        await wait(hass, clock, minutes=2)
-        assert len(attempts) == 10
-    assert times(hass) == (None, None)
-    await wait(hass, clock, hours=1)
-    assert powers(setup) == [True, False]
-
-
-@pytest.mark.parametrize("how", ["cancel", "setting"])
-async def test_should_stop_retrying_while_emitter_is_offline(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-    monkeypatch: pytest.MonkeyPatch,
-    how: str,
-) -> None:
-    """The timer controls do not need the emitter."""
-    await set_hours(hass, off=1)
-    await call_climate(hass, "turn_on")
-    setup._attr_available = False
-    setup.async_write_ha_state()
-    with monkeypatch.context() as patch:
-        fail_to_send(patch, setup)
-        await wait(hass, clock, hours=1)
-    assert hass.states.get(CLIMATE).state == "unavailable"
-    assert times(hass) == (1, None)
-    if how == "cancel":
-        await cancel_timers(hass)
-    else:
-        await set_hours(hass, off=0)
-    assert times(hass) == (None, None)
-    setup._attr_available = True
-    setup.async_write_ha_state()
-    await wait(hass, clock, hours=1)
-    assert powers(setup) == [True]
-
-
-async def test_should_not_promise_a_retry_when_cancelled_meanwhile(
-    hass: HomeAssistant,
-    setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The failed switch no longer matters to anyone."""
-    await set_hours(hass, off=1)
-    await call_climate(hass, "turn_on")
-    slow = fail_slowly(monkeypatch, setup)
-    clock.tick(timedelta(hours=1))
-    async_fire_time_changed(hass)
-    await until(lambda: slow.running)
-    await cancel_timers(hass)
-    await finish(hass, slow)
-    await wait(hass, clock, minutes=5)
-    assert len(slow.started) == 1
-    assert "trying again" not in caplog.text
-
-
-async def test_should_log_the_failure_of_a_plan_that_replaced_a_failing_one(
+async def test_should_show_off_when_handset_sets_only_an_on_timer(
     hass: HomeAssistant,
     setup_with_receiver: MockInfraredEmitterEntity,
     mock_infrared_receiver_entity: MockInfraredReceiverEntity,
-    clock: FrozenDateTimeFactory,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Each plan reports its own first failure."""
-    await turned_off_by_timer(hass, clock)
-    slow = fail_slowly(monkeypatch, setup_with_receiver)
-    clock.tick(timedelta(hours=2))
-    async_fire_time_changed(hass)
+    """That frame says on, but the unit turns off to wait."""
+    await call_climate(hass, "turn_on")
+    hear(
+        mock_infrared_receiver_entity,
+        AcState(power=False, temperature=24).to_command(on_in=6),
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(CLIMATE).state == "off"
+    assert hass.states.get(CLIMATE).attributes["temperature"] == 24
+    hear(
+        mock_infrared_receiver_entity,
+        AcState(power=True, temperature=24).to_command(off_in=6),
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(CLIMATE).state == "cool"
+
+
+async def test_should_clear_timers_when_handset_is_used_during_a_send(
+    hass: HomeAssistant,
+    slow: SlowEmitter,
+    mock_infrared_receiver_entity: MockInfraredReceiverEntity,
+) -> None:
+    """The press is newer than the frame."""
+    await set_minutes(hass, off=60)
+    turn_on = asyncio.ensure_future(call_climate(hass, "turn_on"))
     await until(lambda: slow.running)
-    hear(mock_infrared_receiver_entity, HANDSET_ON)
-    await finish(hass, slow)
-    assert "trying again" not in caplog.text
-    await wait(hass, clock, hours=1)
-    assert caplog.text.count("could not turn the unit off, trying again") == 1
+    hear(
+        mock_infrared_receiver_entity,
+        MitsubishiCommand(mode=MitsubishiMode.HEAT, temperature=26),
+    )
+    slow.gate.set()
+    await turn_on
+    assert hass.states.get(CLIMATE).state == "heat"
+    assert times(hass) == (None, None)
 
 
-async def test_should_log_an_unexpected_failure_once_with_its_origin(
+# Failures and delays
+
+
+async def test_should_change_nothing_when_sending_fails(
     hass: HomeAssistant,
     setup: MockInfraredEmitterEntity,
-    clock: FrozenDateTimeFactory,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A bug in an emitter must not fill the log, and must not end the retries."""
-    await set_hours(hass, off=1)
-    await call_climate(hass, "turn_on")
+    """The unit still has the timers from before."""
+    await start(hass)
+    fail_to_send(monkeypatch, setup)
+    for command in (
+        call_climate(hass, "turn_off"),
+        press(hass, CANCEL),
+        set_minutes(hass, off=30),
+        set_minutes(hass, on=30),
+    ):
+        with pytest.raises(HomeAssistantError, match="offline"):
+            await command
+    assert hass.states.get(CLIMATE).state == "cool"
+    assert times(hass) == (60, 180)
+    assert hass.states.get(OFF_AFTER).state == "60"
+    assert hass.states.get(ON_AFTER).state == "120"
 
-    async def fail(_: MitsubishiCommand) -> None:
-        raise ValueError("boom")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(setup, "async_send_command", fail)
-        await wait(hass, clock, hours=1)
-        for _ in range(3):
-            await wait(hass, clock, minutes=1)
-    assert caplog.text.count("Traceback") == 1
-    assert caplog.text.count("ValueError: boom") == 1
-    await wait(hass, clock, minutes=1)
-    assert powers(setup) == [True, False]
+async def test_should_set_no_timer_when_turning_on_fails(
+    hass: HomeAssistant,
+    setup: MockInfraredEmitterEntity,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing runs yet."""
+    await set_minutes(hass, off=60)
+    fail_to_send(monkeypatch, setup)
+    with pytest.raises(HomeAssistantError, match="offline"):
+        await call_climate(hass, "turn_on")
+    assert hass.states.get(CLIMATE).state == "off"
+    assert times(hass) == (None, None)
+
+
+async def switch_during_a_send(
+    hass: HomeAssistant, slow: SlowEmitter, clock: FrozenDateTimeFactory
+) -> asyncio.Future[None]:
+    """Change the fan just before the unit turns itself off, and let that happen."""
+    slow.gate.set()
+    await start(hass)
+    await wait(hass, clock, 59)
+    slow.gate.clear()
+    change = asyncio.ensure_future(call_climate(hass, "set_fan_mode", fan_mode="1"))
+    await until(lambda: slow.running)
+    clock.tick(timedelta(minutes=1))
+    async_fire_time_changed(hass)
+    slow.gate.set()
+    await asyncio.wait([change])
+    await hass.async_block_till_done()
+    return change
+
+
+async def test_should_stay_on_when_unit_switched_during_a_send(
+    hass: HomeAssistant, slow: SlowEmitter, clock: FrozenDateTimeFactory
+) -> None:
+    """The frame turns it on again, and sets the shortest timer."""
+    change = await switch_during_a_send(hass, slow, clock)
+    assert change.exception() is None
+    assert as_frame(slow.started[-1]) == (True, 1, 12)
+    assert hass.states.get(CLIMATE).state == "cool"
+    assert times(hass) == (69, 179)
+
+
+async def test_should_follow_unit_that_switched_during_a_failed_send(
+    hass: HomeAssistant,
+    slow: SlowEmitter,
+    clock: FrozenDateTimeFactory,
+) -> None:
+    """It never got the frame, so it went off as planned."""
+    slow.fails_from = 1
+    change = await switch_during_a_send(hass, slow, clock)
+    assert isinstance(change.exception(), HomeAssistantError)
+    assert hass.states.get(CLIMATE).state == "off"
+    assert times(hass) == (None, 180)
 
 
 # Restarting and reloading
 
 
-def saved_file(
-    *, power: bool, next_power: bool | None, at: float = 0, **changes: Any
-) -> dict[str, Any]:
-    """Return the settings file as an earlier start left it."""
-    state = AcState(power=power, mode=HVACMode.HEAT, temperature=27).as_dict()
-    timers = {"off_after": 1, "on_after": 2, "next": None}
-    if next_power is not None:
-        due = START + timedelta(hours=at)
-        timers["next"] = {"power": next_power, "at": due.isoformat()}
-    return {"version": 1, "data": {"settings": state, "timers": timers | changes}}
+def saved_file(**timers: Any) -> dict[str, Any]:
+    """Return the settings file of a unit that was on when Home Assistant stopped."""
+    state = AcState(power=True, mode=HVACMode.HEAT, temperature=27).as_dict()
+    return {"version": 1, "data": {"settings": state, "timers": timers}}
+
+
+def saved_times(off: int | None, on: int | None) -> dict[str, str | None]:
+    """Return times in minutes after the start as the file holds them."""
+    return {
+        name: None
+        if minutes is None
+        else (START + timedelta(minutes=minutes)).isoformat()
+        for name, minutes in (("off", off), ("on", on))
+    }
 
 
 async def test_should_save_everything_at_once(
@@ -937,9 +790,11 @@ async def test_should_save_everything_at_once(
     clock: FrozenDateTimeFactory,
 ) -> None:
     """A crash right after a change must not lose it."""
-    await set_hours(hass, off=1, on=2)
+    await set_minutes(hass, off=30, on=60)
     await call_climate(hass, "set_temperature", temperature=27, hvac_mode="heat")
-    await wait(hass, clock, seconds=1)
+    await wait(hass, clock, 4)
+    await call_climate(hass, "turn_on")
+    await wait(hass, clock, 1)
     assert hass_storage[key]["data"] == {
         "settings": {
             "power": True,
@@ -952,112 +807,66 @@ async def test_should_save_everything_at_once(
             "night_mode": False,
         },
         "timers": {
-            "off_after": 1,
-            "on_after": 2,
-            "next": {"power": False, "at": "2026-12-22T13:00:00+00:00"},
+            "off_after": 0.5,
+            "on_after": 1,
+            "wanted": saved_times(30, 90),
+            "expected": saved_times(34, 94),
         },
     }
 
 
-async def test_should_prefer_the_file_after_a_crash(
+@pytest.mark.parametrize(
+    ("off", "on", "state", "left"),
+    [
+        (10, 70, "heat", (10, 70)),
+        (-10, 50, "off", (None, 50)),
+        (-70, -10, "heat", (None, None)),
+        (-10, None, "off", (None, None)),
+        (715, 1435, "heat", (715, 1435)),
+    ],
+)
+async def test_should_catch_up_after_downtime(
     hass: HomeAssistant,
     entry: MockConfigEntry,
     mock_infrared_emitter_entity: MockInfraredEmitterEntity,
     hass_storage: dict[str, Any],
     key: str,
-    clock: FrozenDateTimeFactory,
+    off: int,
+    on: int | None,
+    state: str,
+    left: tuple[int | None, int | None],
 ) -> None:
-    """What Home Assistant saved for the thermostat can be 15 minutes older."""
-    mock_restore_cache_with_extra_data(
-        hass, [(State(CLIMATE, "cool"), AcState(power=True).as_dict())]
+    """The unit went on without Home Assistant."""
+    hass_storage[key] = saved_file(
+        off_after=1,
+        on_after=1,
+        wanted=saved_times(off, on),
+        expected=saved_times(off, on),
     )
-    hass_storage[key] = saved_file(power=False, next_power=True, at=1)
     await set_up(hass, entry)
-    state = hass.states.get(CLIMATE)
-    assert (state.state, state.attributes["temperature"]) == ("off", 27)
-    assert times(hass) == (None, 1)
-    await wait(hass, clock, hours=1)
-    assert powers(mock_infrared_emitter_entity) == [True]
-    assert times(hass) == (2, None)
+    assert hass.states.get(CLIMATE).state == state
+    assert times(hass) == left
+    assert frames(mock_infrared_emitter_entity) == []
 
 
-async def test_should_send_missed_off_after_downtime(
+async def test_should_remember_exact_and_expected_times(
     hass: HomeAssistant,
     entry: MockConfigEntry,
     mock_infrared_emitter_entity: MockInfraredEmitterEntity,
     hass_storage: dict[str, Any],
     key: str,
-    clock: FrozenDateTimeFactory,
 ) -> None:
-    """Back-on counts from the late Off, even when it was due as well."""
-    hass_storage[key] = saved_file(power=True, next_power=False, at=-8)
-    await set_up(hass, entry)
-    await wait(hass, clock, seconds=1)
-    assert powers(mock_infrared_emitter_entity) == [False]
-    assert times(hass) == (None, pytest.approx(2, abs=0.01))
-
-
-@pytest.mark.parametrize(("minutes_late", "frames"), [(9, [True]), (11, [])])
-async def test_should_send_missed_back_on_only_when_recent(
-    hass: HomeAssistant,
-    entry: MockConfigEntry,
-    mock_infrared_emitter_entity: MockInfraredEmitterEntity,
-    hass_storage: dict[str, Any],
-    key: str,
-    clock: FrozenDateTimeFactory,
-    minutes_late: int,
-    frames: list[bool],
-) -> None:
-    """Coming back hours late would be a surprise."""
-    hass_storage[key] = saved_file(power=False, next_power=True, at=-minutes_late / 60)
-    await set_up(hass, entry)
-    await wait(hass, clock, seconds=1)
-    assert powers(mock_infrared_emitter_entity) == frames
-    assert times(hass)[1] is None
-
-
-async def test_should_send_missed_off_when_emitter_loads_later(
-    hass: HomeAssistant,
-    entry: MockConfigEntry,
-    hass_storage: dict[str, Any],
-    key: str,
-    clock: FrozenDateTimeFactory,
-) -> None:
-    """At startup the emitter can be the last to arrive."""
-    er.async_get(hass).async_get_or_create(
-        "infrared", "broadlink", "rm4", suggested_object_id="test_ir_emitter"
+    """The sensors show what the unit does, and frames start from the exact times."""
+    hass_storage[key] = saved_file(
+        off_after=1,
+        on_after=1,
+        wanted=saved_times(54, 114),
+        expected=saved_times(58, 118),
     )
-    hass_storage[key] = saved_file(power=True, next_power=False, at=-1)
     await set_up(hass, entry)
-    await wait(hass, clock, seconds=1)
-    assert times(hass) == (-1, None)
-    tried: list[object] = []
-
-    async def record(*args: object) -> None:
-        tried.append(args[2])
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(
-            "custom_components.mitsubishi_electric_ir.device.async_send_command",
-            record,
-        )
-        hass.states.async_set(EMITTER_ENTITY_ID, "unknown")
-        await wait(hass, clock, seconds=1)
-    assert len(tried) == 1
-    assert hass.states.get(CLIMATE).state == "off"
-
-
-async def test_should_limit_remaining_time_when_clock_was_wrong(
-    hass: HomeAssistant,
-    entry: MockConfigEntry,
-    mock_infrared_emitter_entity: MockInfraredEmitterEntity,
-    hass_storage: dict[str, Any],
-    key: str,
-) -> None:
-    """A board without a battery clock can start in the past."""
-    hass_storage[key] = saved_file(power=True, next_power=False, at=500)
-    await set_up(hass, entry)
-    assert times(hass) == (1, None)
+    assert times(hass) == (58, 118)
+    await call_climate(hass, "turn_on")
+    assert frames(mock_infrared_emitter_entity) == [(True, 5, 11)]
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -1069,8 +878,7 @@ async def test_should_continue_after_reload(
     disabled: bool,
 ) -> None:
     """Also when the thermostat entity is disabled."""
-    await set_hours(hass, off=1, on=2)
-    await call_climate(hass, "set_temperature", temperature=27, hvac_mode="heat")
+    await start(hass)
     if disabled:
         er.async_get(hass).async_update_entity(
             CLIMATE, disabled_by=er.RegistryEntryDisabler.USER
@@ -1078,76 +886,25 @@ async def test_should_continue_after_reload(
     clock.tick(timedelta(minutes=30))
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
-    assert times(hass) == (1, None)
-    await wait(hass, clock, minutes=30)
-    assert times(hass) == (None, 3)
-    assert await hass.config_entries.async_reload(entry.entry_id)
-    await hass.async_block_till_done()
-    await wait(hass, clock, hours=2)
-    assert powers(setup) == [True, False, True]
-    back_on = sent(setup)[-1].state
-    assert (back_on.mode, back_on.temperature) == (MitsubishiMode.HEAT, 27)
+    assert times(hass) == (60, 180)
+    await wait(hass, clock, 30)
+    assert times(hass) == (None, 180)
+    assert entry.runtime_data.state.power is False
+    assert len(frames(setup)) == 1
 
 
-async def test_should_send_off_once_when_reloaded_during_the_send(
+async def test_should_stop_following_when_unloaded(
     hass: HomeAssistant,
-    off_is_sending: SlowEmitter,
+    setup: MockInfraredEmitterEntity,
     entry: MockConfigEntry,
     clock: FrozenDateTimeFactory,
 ) -> None:
-    """The new object goes on where the old one stopped."""
-    await finish(hass, off_is_sending, hass.config_entries.async_reload(entry.entry_id))
-    assert times(hass) == (None, 3)
-    await wait(hass, clock, minutes=5)
-    assert [c.state.power for c in off_is_sending.started] == [True, False]
-
-
-async def test_should_send_off_once_when_due_during_a_reload(
-    hass: HomeAssistant,
-    slow: SlowEmitter,
-    entry: MockConfigEntry,
-    clock: FrozenDateTimeFactory,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The old object is refused and must not try again."""
-    slow.gate.set()
-    await set_hours(hass, off=1)
-    await call_climate(hass, "turn_on")
-    slow.gate.clear()
-    fan = hass.async_create_task(call_climate(hass, "set_fan_mode", fan_mode="1"))
-    await until(lambda: slow.running)
-    reload = hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    clock.tick(timedelta(hours=1))
-    async_fire_time_changed(hass)
-    for _ in range(20):
-        await asyncio.sleep(0)
-    slow.gate.set()
-    await asyncio.gather(fan, reload)
-    await wait(hass, clock, minutes=5)
-    assert [c.state.power for c in slow.started] == [True, True, False]
-    assert "being reloaded" not in warnings(caplog)
-
-
-async def test_should_refuse_to_cancel_what_was_already_reloaded(
-    hass: HomeAssistant, slow: SlowEmitter, entry: MockConfigEntry
-) -> None:
-    """Otherwise the button seems to work while the timer runs on."""
-    slow.gate.set()
-    await set_hours(hass, off=1)
-    await call_climate(hass, "turn_on")
-    slow.gate.clear()
-    fan = hass.async_create_task(call_climate(hass, "set_fan_mode", fan_mode="1"))
-    await until(lambda: slow.running)
-    timers = entry.runtime_data.timers
-    reload = hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
-    await finish(hass, slow, fan, reload)
-    with pytest.raises(HomeAssistantError, match="reloaded"):
-        timers.async_cancel()
-    assert times(hass) == (1, None)
-    await cancel_timers(hass)
-    assert times(hass) == (None, None)
+    """By then another object may follow the unit."""
+    await start(hass)
+    ac = entry.runtime_data
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await wait(hass, clock, 60)
+    assert ac.state.power is True
 
 
 # The settings file
@@ -1167,7 +924,7 @@ async def test_should_not_write_after_unloading(
     before = hass_storage.pop(key)
     assert before["data"]["settings"]["power"] is False
     ac.async_update(AcState(power=True))
-    await wait(hass, clock, seconds=1)
+    await wait(hass, clock, 1)
     assert key not in hass_storage
 
 
@@ -1183,7 +940,7 @@ async def test_should_take_over_settings_from_older_version(
     old = AcState(power=True, mode=HVACMode.HEAT, temperature=27)
     mock_restore_cache_with_extra_data(hass, [(State(CLIMATE, "heat"), old.as_dict())])
     await set_up(hass, entry)
-    await wait(hass, clock, seconds=1)
+    await wait(hass, clock, 1)
     assert hass_storage[key]["data"]["settings"]["temperature"] == 27
     assert hass.states.get(CLIMATE).state == "heat"
     assert times(hass) == (None, None)
@@ -1217,7 +974,7 @@ async def test_should_not_write_before_the_thermostat_restored(
         MitsubishiElectricAc, "async_get_last_extra_data", restore_slowly
     )
     await set_up(hass, entry)
-    await wait(hass, clock, seconds=1)
+    await wait(hass, clock, 1)
     assert written == [False]
     assert hass_storage[key]["data"]["settings"]["temperature"] == 27
 
@@ -1227,9 +984,33 @@ async def test_should_not_write_before_the_thermostat_restored(
     [
         None,
         {},
-        {"off_after": 99, "on_after": 0, "next": None},
-        {"off_after": 1, "on_after": 0, "next": {"power": False, "at": "soon"}},
-        {"off_after": 1, "on_after": 0, "next": {"power": True, "at": "2026-12-22"}},
+        {"off_after": 99, "on_after": 0},
+        {"off_after": 1, "on_after": 0, "wanted": {"off": "soon", "on": None}},
+        {
+            "off_after": 1,
+            "on_after": 0,
+            "wanted": saved_times(60, None),
+            "expected": {"off": "2026-12-22T13:00:00", "on": None},
+        },
+        {
+            "off_after": 1,
+            "on_after": 0,
+            "wanted": saved_times(60, None),
+            "expected": saved_times(None, 60),
+        },
+        # Saved while the clock was wrong. The unit cannot wait for this long.
+        {
+            "off_after": 1,
+            "on_after": 0,
+            "wanted": saved_times(4320, None),
+            "expected": saved_times(4320, None),
+        },
+        # A timer of version 0.3, which the unit knows nothing about.
+        {
+            "off_after": 1,
+            "on_after": 0,
+            "next": {"power": False, "at": "2026-12-22T13:00:00+00:00"},
+        },
     ],
 )
 async def test_should_start_without_timers_when_file_is_damaged(
@@ -1241,12 +1022,26 @@ async def test_should_start_without_timers_when_file_is_damaged(
     timers: dict[str, Any] | None,
 ) -> None:
     """The unit must stay controllable."""
-    hass_storage[key] = saved_file(power=True, next_power=None)
+    hass_storage[key] = saved_file()
     hass_storage[key]["data"]["timers"] = timers
     await set_up(hass, entry)
     assert hass.states.get(CLIMATE).attributes["temperature"] == 27
     assert times(hass) == (None, None)
     assert not sent(mock_infrared_emitter_entity)
+
+
+async def test_should_keep_settings_from_version_0_3(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    mock_infrared_emitter_entity: MockInfraredEmitterEntity,
+    hass_storage: dict[str, Any],
+    key: str,
+) -> None:
+    """That version saved hours too, but showed them."""
+    hass_storage[key] = saved_file(off_after=1.5, on_after=12, next=None)
+    await set_up(hass, entry)
+    assert hass.states.get(OFF_AFTER).state == "90"
+    assert hass.states.get(ON_AFTER).state == "720"
 
 
 @pytest.mark.parametrize("content", [{}, {"settings": {"mode": "?"}, "timers": {}}])
@@ -1275,7 +1070,7 @@ async def test_should_delete_file_when_removed(
     key: str,
 ) -> None:
     """A new entry must not start with old timers."""
-    await set_hours(hass, off=1)
+    await set_minutes(hass, off=60)
     await call_climate(hass, "turn_on")
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
